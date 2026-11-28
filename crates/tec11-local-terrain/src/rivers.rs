@@ -88,11 +88,53 @@ pub struct LakeQueryResult {
     pub state: LakeState,
 }
 
+/// Deterministic caprock knickpoint waterfall along a steep descending river reach.
+#[derive(Clone, Debug)]
+pub struct WaterfallSite {
+    pub crest_xy_m: [f64; 2],
+    /// Unit downstream flow direction `[dx, dy]` in the local tangent plane.
+    pub dir_2d: [f64; 2],
+    /// Upstream water surface elevation at the lip (meters).
+    pub z_crest_m: f32,
+    /// Downstream plunge-pool water surface elevation (meters).
+    pub z_plunge_m: f32,
+    /// Vertical drop height (`z_crest_m - z_plunge_m`, meters).
+    pub drop_m: f32,
+    /// Waterfall crest width (meters).
+    pub width_m: f32,
+    /// Radius of the scoured plunge pool downstream of the lip (meters).
+    pub pool_radius_m: f32,
+    /// Extra scour depth of the plunge pool below `z_plunge_m` (meters).
+    pub pool_depth_m: f32,
+    /// Upstream reach water-surface grade (`m` vertical per `m` horizontal, `>= 0.0`).
+    pub upstream_slope: f32,
+    /// Downstream reach water-surface grade (`m` vertical per `m` horizontal, `>= 0.0`).
+    pub downstream_slope: f32,
+}
+
+/// Evaluation of a [`WaterfallSite`] at a local `(x_m, y_m)` column.
+#[derive(Copy, Clone, Debug)]
+pub struct WaterfallQueryResult {
+    /// Blend weight in `[0.0, 1.0]` for the waterfall cliff escarpment & plunge-pool basin.
+    pub blend: f32,
+    /// Target ground/bed elevation (meters) shaped by the caprock lip, vertical cliff, and plunge pool.
+    pub target_bed_m: f32,
+    /// Water surface elevation if this column is in the upstream lip, falling water curtain, or plunge pool.
+    pub water_elev_m: Option<f32>,
+    /// True when this column is directly on the vertical falling water sheet/cascade face.
+    pub is_falling_sheet: bool,
+    /// True when this column is on the dry flanking cliff wall directly beside the falling sheet.
+    pub is_cliff_wall: bool,
+    /// Bottom elevation of the falling water sheet (meters).
+    pub fall_bottom_m: f32,
+}
+
 /// Continuous, anchor-invariant hydrology-first vector drainage network.
 #[derive(Clone, Debug, Default)]
 pub struct DrainageNetwork {
     pub reaches: Vec<DrainageReach>,
     pub lakes: Vec<LakeBasin>,
+    pub waterfalls: Vec<WaterfallSite>,
 }
 
 impl DrainageNetwork {
@@ -274,7 +316,133 @@ impl DrainageNetwork {
         // and impermeable structural depressions).
         let lakes = build_structural_lakes(anchor, strat, &reaches);
 
-        Self { reaches, lakes }
+        // Place deterministic caprock knickpoint waterfalls + plunge pools on steep descending reaches,
+        // splitting each waterfall reach into strictly monotonic upstream (`z0 -> z_crest`) and
+        // downstream (`z_plunge -> z1`) sub-reaches so water NEVER rises back up downstream.
+        let waterfalls = build_knickpoint_waterfalls(anchor, &mut reaches);
+
+        Self {
+            reaches,
+            lakes,
+            waterfalls,
+        }
+    }
+
+    /// Query the nearest influencing [`WaterfallSite`] at `(x_m, y_m)`.
+    pub fn query_waterfall(&self, x_m: f64, y_m: f64) -> Option<WaterfallQueryResult> {
+        let mut best: Option<WaterfallQueryResult> = None;
+        for wf in &self.waterfalls {
+            let dx = x_m - wf.crest_xy_m[0];
+            let dy = y_m - wf.crest_xy_m[1];
+            // Waterfall-local coordinates: `along` points downstream, `across` is perpendicular
+            let along = (dx * wf.dir_2d[0] + dy * wf.dir_2d[1]) as f32;
+            let across = (-dx * wf.dir_2d[1] + dy * wf.dir_2d[0]) as f32;
+
+            let half_w = (wf.width_m * 0.5).max(3.0);
+            let outer_across = half_w * 2.2 + 22.0;
+            let upstream_extent = 24.0f32;
+            let downstream_extent = wf.pool_radius_m + 18.0;
+
+            if along < -upstream_extent
+                || along > downstream_extent
+                || across.abs() > outer_across
+            {
+                continue;
+            }
+
+            // Smooth spatial envelope fading to 0 at the outer margins of the waterfall zone
+            let env_u = if along < -upstream_extent * 0.5 {
+                let t = ((-along - upstream_extent * 0.5) / (upstream_extent * 0.5)).clamp(0.0, 1.0);
+                1.0 - t * t * (3.0 - 2.0 * t)
+            } else if along > downstream_extent * 0.65 {
+                let t = ((along - downstream_extent * 0.65) / (downstream_extent * 0.35)).clamp(0.0, 1.0);
+                1.0 - t * t * (3.0 - 2.0 * t)
+            } else {
+                1.0
+            };
+            let env_a = if across.abs() > half_w * 1.4 {
+                let t = ((across.abs() - half_w * 1.4) / (outer_across - half_w * 1.4).max(1.0))
+                    .clamp(0.0, 1.0);
+                1.0 - t * t * (3.0 - 2.0 * t)
+            } else {
+                1.0
+            };
+            let blend = (env_u * env_a).clamp(0.0, 1.0);
+            if blend < 0.01 {
+                continue;
+            }
+
+            // Resistant caprock shelf upstream (`along <= 0`), dramatic cliff face (`0..2.6 m`),
+            // scoured plunge pool (`2.6..2.6+pool_radius_m`), and sloping lower gorge downstream.
+            let in_channel_w = across.abs() <= half_w;
+            let bank_rise = if in_channel_w {
+                0.0
+            } else {
+                let d_bank = (across.abs() - half_w).max(0.0);
+                (d_bank * 0.42).min(14.0)
+            };
+
+            let mut water_elev_m: Option<f32> = None;
+            let mut is_falling_sheet = false;
+            let mut is_cliff_wall = false;
+            let fall_bottom_m = wf.z_plunge_m;
+
+            let target_bed_m = if along <= 0.0 {
+                // Upstream caprock ledge & channel approaching the lip, matching upstream reach grade
+                let z_up = wf.z_crest_m + (-along) * wf.upstream_slope;
+                if in_channel_w {
+                    water_elev_m = Some(z_up);
+                    z_up - 1.5
+                } else {
+                    z_up + 1.4 + bank_rise
+                }
+            } else if along <= 2.6 {
+                // Vertical cliff face / falling water sheet right at the lip!
+                let u = (along / 2.6).clamp(0.0, 1.0);
+                if in_channel_w {
+                    is_falling_sheet = true;
+                    water_elev_m = Some(wf.z_crest_m - u * wf.drop_m * 0.18);
+                    // Undercut/recess behind the falling sheet into the plunge pool
+                    wf.z_plunge_m - wf.pool_depth_m * 0.55
+                } else {
+                    // Steep flanking cliff wall dropping from upper plateau to lower gorge
+                    is_cliff_wall = true;
+                    let cliff_u = u * u * (3.0 - 2.0 * u);
+                    (wf.z_crest_m * (1.0 - cliff_u) + wf.z_plunge_m * cliff_u) + 1.4 + bank_rise
+                }
+            } else {
+                // Downstream plunge pool bowl + sloping lower outflow matching the split downstream reach
+                let z_down = wf.z_plunge_m - (along - 2.6) * wf.downstream_slope;
+                let pool_center_along = 2.6 + wf.pool_radius_m * 0.52;
+                let pool_dist =
+                    ((along - pool_center_along).powi(2) + (across * 0.92).powi(2)).sqrt();
+                let in_pool = pool_dist <= wf.pool_radius_m;
+
+                if in_pool {
+                    let rn = (pool_dist / wf.pool_radius_m.max(1.0)).clamp(0.0, 1.0);
+                    water_elev_m = Some(z_down);
+                    z_down - wf.pool_depth_m * (1.0 - rn * rn).max(0.22)
+                } else if in_channel_w {
+                    water_elev_m = Some(z_down);
+                    z_down - 1.8
+                } else {
+                    z_down + 1.6 + bank_rise
+                }
+            };
+
+            let res = WaterfallQueryResult {
+                blend,
+                target_bed_m,
+                water_elev_m,
+                is_falling_sheet,
+                is_cliff_wall,
+                fall_bottom_m,
+            };
+            if best.map_or(true, |b| res.blend > b.blend) {
+                best = Some(res);
+            }
+        }
+        best
     }
 
     /// Query the nearest influencing river reach at `(x_m, y_m)`.
@@ -364,6 +532,135 @@ pub fn classify_lake_state(
     } else {
         LakeState::Freshwater
     }
+}
+
+/// Identify steep descending river reaches and concentrate their real elevation drop at
+/// deterministic caprock knickpoint waterfalls. Each chosen reach is split right at the lip into
+/// an upstream sub-reach (`z0 -> z_crest_m`) and a downstream sub-reach (`z_plunge_m -> z1`),
+/// preserving strict downstream monotonicity (`z0 >= z_crest_m > z_plunge_m >= z1`) so water
+/// never rises back up downstream of the plunge pool.
+fn build_knickpoint_waterfalls(
+    anchor: &LocalZoomAnchor,
+    reaches: &mut Vec<DrainageReach>,
+) -> Vec<WaterfallSite> {
+    let sea_m = anchor.sea_level_m as f32;
+    let max_r = anchor.parent_tile_radius_m * 1.35;
+
+    let mut candidates: Vec<(f32, usize, WaterfallSite)> = Vec::new();
+    for (idx, seg) in reaches.iter().enumerate() {
+        let z0 = seg.z_water_0_m;
+        let z1 = seg.z_water_1_m;
+        let seg_drop = z0 - z1;
+        // Require a genuine physical drop of at least 6.0 m across this single reach so the
+        // entire waterfall drop is paid out of the reach's real elevation budget (never rebounding).
+        if seg_drop < 6.0 || z1 <= sea_m + 6.0 {
+            continue;
+        }
+        let mx = 0.5 * (seg.p0_m[0] + seg.p1_m[0]);
+        let my = 0.5 * (seg.p0_m[1] + seg.p1_m[1]);
+        if (mx * mx + my * my).sqrt() > max_r {
+            continue;
+        }
+        let dx = seg.p1_m[0] - seg.p0_m[0];
+        let dy = seg.p1_m[1] - seg.p0_m[1];
+        let seg_len = (dx * dx + dy * dy).sqrt().max(1.0);
+        if seg_len < 120.0 {
+            continue;
+        }
+        let slope = seg_drop / (seg_len as f32);
+        if slope < 0.004 {
+            continue;
+        }
+
+        let dir_2d = [dx / seg_len, dy / seg_len];
+        // Concentrate up to 85% of this reach's real drop (capped at 20 m) at the knickpoint lip,
+        // leaving a gentle downhill grade upstream (z0 -> z_crest) and downstream (z_plunge -> z1).
+        let drop_m = (seg_drop * 0.85).clamp(6.0, 20.0).min(seg_drop);
+        let remainder = (seg_drop - drop_m).max(0.0);
+        let z_crest_m = z0 - remainder * 0.5;
+        let z_plunge_m = z_crest_m - drop_m;
+        let half_len = (seg_len * 0.5).max(10.0) as f32;
+        let upstream_slope = ((z0 - z_crest_m) / half_len).max(0.0);
+        let downstream_slope = ((z_plunge_m - z1) / (half_len - 2.6).max(10.0)).max(0.0);
+        let width_m = (seg.channel_width_m * 0.85).clamp(6.0, 32.0);
+        let pool_radius_m = (width_m * 0.65 + drop_m * 0.35).clamp(7.0, 22.0);
+        let pool_depth_m = (drop_m * 0.30).clamp(2.5, 6.5);
+
+        let score = slope * (1.0 + (seg.channel_width_m / 40.0).min(1.5));
+        candidates.push((
+            score,
+            idx,
+            WaterfallSite {
+                crest_xy_m: [mx, my],
+                dir_2d,
+                z_crest_m,
+                z_plunge_m,
+                drop_m,
+                width_m,
+                pool_radius_m,
+                pool_depth_m,
+                upstream_slope,
+                downstream_slope,
+            },
+        ));
+    }
+
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut chosen: Vec<(usize, WaterfallSite)> = Vec::new();
+    const MIN_SPACING_M: f64 = 3_000.0;
+    for (_, idx, wf) in candidates {
+        if chosen.len() >= 10 {
+            break;
+        }
+        let too_close = chosen.iter().any(|(_, existing)| {
+            let ddx = existing.crest_xy_m[0] - wf.crest_xy_m[0];
+            let ddy = existing.crest_xy_m[1] - wf.crest_xy_m[1];
+            (ddx * ddx + ddy * ddy).sqrt() < MIN_SPACING_M
+        });
+        if !too_close {
+            chosen.push((idx, wf));
+        }
+    }
+
+    // Split each chosen reach in-place into its upstream (p0 -> crest, z0 -> z_crest_m) and
+    // downstream (crest + 2.6m -> p1, z_plunge_m -> z1) sub-reaches.
+    let mut extra_reaches: Vec<DrainageReach> = Vec::with_capacity(chosen.len());
+    let mut out: Vec<WaterfallSite> = Vec::with_capacity(chosen.len());
+    for (idx, wf) in chosen {
+        let orig = reaches[idx].clone();
+        let w_mid = 0.5 * (orig.channel_width_0_m + orig.channel_width_1_m);
+        let plunge_start = [
+            wf.crest_xy_m[0] + wf.dir_2d[0] * 2.6,
+            wf.crest_xy_m[1] + wf.dir_2d[1] * 2.6,
+        ];
+
+        // Replace `reaches[idx]` with upstream half (`p0 -> crest_xy_m`, `z0 -> z_crest_m`)
+        reaches[idx] = DrainageReach {
+            p0_m: orig.p0_m,
+            p1_m: wf.crest_xy_m,
+            z_water_0_m: orig.z_water_0_m,
+            z_water_1_m: wf.z_crest_m,
+            channel_width_0_m: orig.channel_width_0_m,
+            channel_width_1_m: w_mid,
+            ..orig
+        };
+
+        // Append downstream half (`plunge_start -> p1`, `z_plunge_m -> z1`)
+        extra_reaches.push(DrainageReach {
+            p0_m: plunge_start,
+            p1_m: orig.p1_m,
+            z_water_0_m: wf.z_plunge_m,
+            z_water_1_m: orig.z_water_1_m,
+            channel_width_0_m: w_mid,
+            channel_width_1_m: orig.channel_width_1_m,
+            ..orig
+        });
+
+        out.push(wf);
+    }
+    reaches.extend(extra_reaches);
+    out
 }
 
 fn build_structural_lakes(
@@ -993,5 +1290,132 @@ mod tests {
             classify_lake_state(0.08, 28.0, 0.0, 0.0, 2.0, 0.50, 0.40),
             LakeState::SaltFlat
         );
+    }
+
+    #[test]
+    fn test_knickpoint_waterfall_and_plunge_pool() {
+        let wf = WaterfallSite {
+            crest_xy_m: [0.0, 0.0],
+            dir_2d: [1.0, 0.0],
+            z_crest_m: 420.0,
+            z_plunge_m: 406.0,
+            drop_m: 14.0,
+            width_m: 10.0,
+            pool_radius_m: 11.0,
+            pool_depth_m: 4.2,
+            upstream_slope: 0.0,
+            downstream_slope: 0.0,
+        };
+        let net = DrainageNetwork {
+            reaches: Vec::new(),
+            lakes: Vec::new(),
+            waterfalls: vec![wf],
+        };
+
+        // Upstream lip: water at z_crest_m = 420 m
+        let up = net.query_waterfall(-4.0, 0.0).expect("upstream lip hit");
+        assert!(!up.is_falling_sheet);
+        assert_eq!(up.water_elev_m, Some(420.0));
+
+        // Falling water curtain right downstream of lip
+        let fall = net.query_waterfall(1.2, 0.0).expect("falling curtain hit");
+        assert!(fall.is_falling_sheet);
+        assert!(fall.water_elev_m.is_some());
+        assert!(fall.target_bed_m < 406.0);
+
+        // Downstream plunge pool: water at z_plunge_m = 406 m, deep scoured bed
+        let pool = net.query_waterfall(8.0, 0.0).expect("plunge pool hit");
+        assert!(!pool.is_falling_sheet);
+        assert_eq!(pool.water_elev_m, Some(406.0));
+        assert!(pool.target_bed_m < 403.0);
+
+        // Sharp vertical drop between upstream lip and plunge pool
+        assert!((up.water_elev_m.unwrap() - pool.water_elev_m.unwrap() - 14.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_steep_waterfall_stays_wet_and_monotonic_downstream() {
+        // Steep alpine reach dropping 80 m over 240 m (slope 0.33 m/m):
+        // drop_m is capped at 20 m, leaving 30 m of drop upstream and 30 m downstream.
+        let mut reaches = vec![DrainageReach {
+            p0_m: [-120.0, 0.0],
+            p1_m: [120.0, 0.0],
+            z_water_0_m: 2881.0,
+            z_water_1_m: 2801.0,
+            order: 0,
+            channel_width_m: 12.0,
+            channel_width_0_m: 12.0,
+            channel_width_1_m: 12.0,
+            channel_depth_m: 2.5,
+            valley_half_width_m: 120.0,
+            bend_bias: 0.0,
+            discharge: 5.0,
+        }];
+        let anchor = LocalZoomAnchor {
+            world_seed: 42,
+            stage: crate::anchor::SnapshotStage::Prehistory,
+            grid_size: 5,
+            radius_km: 6371.0,
+            parent_tile_id: 0,
+            parent_tile_radius_m: 100_000.0,
+            anchor_normal: [0.0, 1.0, 0.0],
+            tangent_east: [1.0, 0.0, 0.0],
+            tangent_north: [0.0, 0.0, 1.0],
+            sea_level_m: 0.0,
+            has_atmosphere: true,
+            has_life: true,
+            is_pentagon: false,
+            neighbors: Vec::new(),
+            river_edges: Vec::new(),
+            fine_samples: Vec::new(),
+            fine_spacing_m: 0.0,
+            tile_frames: Vec::new(),
+        };
+        let waterfalls = build_knickpoint_waterfalls(&anchor, &mut reaches);
+        assert_eq!(waterfalls.len(), 1);
+        assert_eq!(reaches.len(), 2, "reach should be split into upstream + downstream");
+
+        let net = DrainageNetwork {
+            reaches,
+            lakes: Vec::new(),
+            waterfalls,
+        };
+
+        let mut prev_zw = f32::INFINITY;
+        for along_i in -30..=90 {
+            let x = along_i as f64;
+            let rh = net.query_rivers(x, 0.0, 0.0, true);
+            let wf = net.query_waterfall(x, 0.0);
+
+            let (mut bed, mut zw) = if let Some(r) = rh {
+                assert!(r.in_channel, "centerline at x={x} should be in river channel");
+                (r.bed_elev_m, Some(r.z_water_m))
+            } else {
+                (2800.0, None)
+            };
+            if let Some(w) = wf {
+                if let Some(w_zw) = w.water_elev_m {
+                    if w.is_falling_sheet {
+                        bed = w.target_bed_m;
+                        zw = Some(w_zw);
+                    } else {
+                        let final_zw = zw.map_or(w_zw, |rz| rz.min(w_zw));
+                        bed = (bed * (1.0 - w.blend) + w.target_bed_m * w.blend).min(final_zw - 0.8);
+                        zw = Some(final_zw);
+                    }
+                }
+            }
+
+            let z_water = zw.unwrap_or_else(|| panic!("dry gap at x={x}"));
+            assert!(
+                bed < z_water - 0.5,
+                "bed rose above water (dry dam) at x={x}: bed={bed}, z_water={z_water}"
+            );
+            assert!(
+                z_water <= prev_zw + 1e-3,
+                "water rebounded uphill at x={x}: z_water={z_water} > prev={prev_zw}"
+            );
+            prev_zw = z_water;
+        }
     }
 }
