@@ -250,14 +250,14 @@ pub fn synthesize_column_with_options(
         }
     }
 
-    // 6. Karst surface sinkholes (dolines) in dry humid high-calcity strata well away from rivers/lakes
+    // 6. Karst surface sinkholes (dolines) in dry humid carbonate strata well away from rivers/lakes
     let away_from_river = river_hit.map_or(true, |rh| rh.valley_blend < 0.15);
     if anchor.has_atmosphere
         && !is_river
         && !is_lake
         && away_from_river
         && elev_m > sea_m + 12.0
-        && top_rock.calcity > 0.65
+        && top_rock.calcity > 0.35
         && ctx.precip_norm > 0.25
     {
         let sink = fbm2(x_m / 55.0, y_m / 55.0, seed ^ 0x7077, 2);
@@ -497,9 +497,10 @@ pub fn sample_cell_at_z(
         .is_some_and(|vh| vh.in_conduit_or_dike);
 
     if !in_volcanic_conduit {
-        // 5a. Karst cavern dissolution inside soluble high-calcity or evaporite strata
+        // 5a. Karst cavern dissolution inside soluble carbonate (`calcity > 0.35`, matching
+        //     warm-sea carbonate beds in `tec11-geology`) or evaporite (`salinity > 0.55`) strata
         if anchor.has_atmosphere
-            && (slice.calcity > 0.65 || slice.salinity > 0.55)
+            && (slice.calcity > 0.35 || slice.salinity > 0.55)
             && col.ctx.precip_norm > 0.25
             && depth_below > 4.0
         {
@@ -715,6 +716,48 @@ mod tests {
         assert!(
             cave_cells > 50,
             "Expected karst caverns in humid high-calcity limestone (found {cave_cells} cave cells)"
+        );
+
+        // Warm-sea carbonate beds on Earth-like worlds (~28 C ocean -> calcity ~0.40) should also
+        // dissolve into karst caverns under humid climate.
+        let warm_carbonate = Rock {
+            kind: RockKind::Sedimentary,
+            name: "sandstone",
+            felsity: 0.48,
+            toughness: 0.52,
+            clasticity: Some(1.0),
+            calcity: Some(0.40),
+            bogginess: None,
+            quartzity: None,
+            sulfidity: None,
+            salinity: None,
+        };
+        let warm_anchor = synthetic_anchor(true, 1.0, 1.0, warm_carbonate, 0.55);
+        let warm_strat = RegionalStratigraphyField::from_anchor(&warm_anchor);
+        let mut warm_cave_cells = 0usize;
+        for ix in 0..20 {
+            for iy in 0..20 {
+                let x = (ix as f64) * 2.5;
+                let y = (iy as f64) * 2.5;
+                let col = synthesize_column(&warm_anchor, &warm_strat, &empty, &no_volc, x, y);
+                for dz in 5..25 {
+                    let c = sample_cell_at_z(
+                        &warm_anchor,
+                        &warm_strat,
+                        &col,
+                        x,
+                        y,
+                        col.surface_elev_m - (dz as f32),
+                    );
+                    if (c.flags & cell_flags::NATURAL_CAVE) != 0 {
+                        warm_cave_cells += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            warm_cave_cells > 50,
+            "Expected karst caverns in humid calcity=0.40 carbonate rock (found {warm_cave_cells} cells)"
         );
     }
 
