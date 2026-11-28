@@ -446,7 +446,7 @@ impl LocalTerrainWorld {
                 }
                 if self.anchor.has_atmosphere && !col.is_ocean {
                     if let Some(top) = col.strata.first() {
-                        if top.calcity > 0.65 && col.ctx.precip_norm > 0.25 {
+                        if top.calcity > 0.35 && col.ctx.precip_norm > 0.25 {
                             let score = top.calcity * col.ctx.precip_norm;
                             if best_karst.map_or(true, |(_, _, s)| score > s) {
                                 best_karst = Some((xy, col.surface_elev_m, score));
