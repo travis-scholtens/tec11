@@ -34,6 +34,7 @@ pub use mesher::{HexMeshBuffers, LocalTerrainMesher};
 pub use rivers::{
     build_river_splines, classify_lake_state, query_rivers, DrainageNetwork, DrainageReach,
     LakeBasin, LakeQueryResult, LakeState, RiverQueryResult, RiverSplineSegment,
+    WaterfallQueryResult, WaterfallSite,
 };
 pub use stratigraphy::{
     CorrelatedStratum, InterpolatedLocalContext, LocalStratumSlice, MineralVeinSpec,
@@ -174,6 +175,10 @@ impl LocalTerrainWorld {
 
     pub fn rivers(&self) -> &[DrainageReach] {
         &self.drainage.reaches
+    }
+
+    pub fn waterfalls(&self) -> &[WaterfallSite] {
+        &self.drainage.waterfalls
     }
 
     pub fn drainage(&self) -> &DrainageNetwork {
@@ -318,6 +323,24 @@ impl LocalTerrainWorld {
                     description: format!("Riverbank (~{:.0} m wide channel) at {:.0} m elevation", w, z_w),
                 });
             }
+        }
+
+        // 1b. Knickpoint Waterfall + Plunge Pool on steep descending river reaches
+        if let Some(wf) = self.drainage.waterfalls.iter().find(|w| {
+            let d = (w.crest_xy_m[0].powi(2) + w.crest_xy_m[1].powi(2)).sqrt();
+            d <= max_r * 1.25
+        }) {
+            // Position POI right at the crest lip so L3 frames the upper river, vertical drop, & plunge pool
+            pois.push(LocalPointOfInterest {
+                kind: "waterfall",
+                label: format!("Waterfall ({:.0} m drop)", wf.drop_m),
+                local_xy_m: wf.crest_xy_m,
+                elevation_m: wf.z_crest_m,
+                description: format!(
+                    "Caprock waterfall plunging {:.0} m ({:.0} m wide) into a {:.1} m deep plunge pool at {:.0} m elevation",
+                    wf.drop_m, wf.width_m, wf.pool_depth_m, wf.z_plunge_m
+                ),
+            });
         }
 
         // 2. Structural Lake / Salt Flat / Frozen Lake

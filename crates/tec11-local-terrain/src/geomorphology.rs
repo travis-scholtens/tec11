@@ -213,6 +213,38 @@ pub fn synthesize_column_with_options(
         }
     }
 
+    // 4b. Caprock knickpoint waterfalls: sharp cliff escarpment, falling water curtain, and plunge pool
+    if anchor.has_atmosphere {
+        if let Some(wf) = drainage.query_waterfall(x_m, y_m) {
+            if let Some(zw) = wf.water_elev_m {
+                if wf.is_falling_sheet {
+                    elev_m = wf.target_bed_m;
+                    is_river = true;
+                    is_sandbar = false;
+                    river_water_elev = Some(zw);
+                } else {
+                    let final_zw = river_water_elev.map_or(zw, |rz| rz.min(zw));
+                    elev_m = (elev_m * (1.0 - wf.blend) + wf.target_bed_m * wf.blend)
+                        .min(final_zw - 0.8);
+                    is_river = true;
+                    is_sandbar = false;
+                    river_water_elev = Some(final_zw);
+                }
+            } else if wf.is_cliff_wall {
+                // Flanking vertical cliff walls beside the falling water sheet stay dry rock
+                elev_m = elev_m * (1.0 - wf.blend) + wf.target_bed_m * wf.blend;
+                if wf.blend > 0.5 && is_river {
+                    is_river = false;
+                    river_water_elev = None;
+                }
+            } else if !is_river {
+                // Only shape dry banks outside the active river channel; never raise rock inside
+                // an already-wetted river channel.
+                elev_m = elev_m * (1.0 - wf.blend) + wf.target_bed_m * wf.blend;
+            }
+        }
+    }
+
     // 5. Climate- & rock-gated structural LakeBasins (impact craters, glacial troughs, basins)
     let mut is_lake = false;
     let mut lake_state_hit: Option<LakeState> = None;
