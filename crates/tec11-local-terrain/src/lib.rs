@@ -477,9 +477,13 @@ impl LocalTerrainWorld {
                         }
                     }
                 }
-                // Check shallowest mineralized bed
+                // Check shallowest mineralized bed (preferring its richest vein)
                 for s in col.strata.iter().take(3) {
-                    if let Some(vein) = s.mineral_veins.first() {
+                    if let Some(vein) = s
+                        .mineral_veins
+                        .iter()
+                        .max_by(|a, b| a.density.total_cmp(&b.density))
+                    {
                         let depth = (col.surface_elev_m - s.top_z_m).max(0.0);
                         if depth < 250.0 && best_ore.map_or(true, |(_, _, d, _)| depth < d) {
                             best_ore = Some((xy, col.surface_elev_m, depth, vein.material));
@@ -1262,5 +1266,108 @@ mod tests {
             checked_lakes > 0,
             "Expected to verify at least one crater lake in Earth Prehistory simulation"
         );
+    }
+
+    #[test]
+    fn test_polymetallic_mineral_veins_and_diverse_earth_ores() {
+        // 1. Verify Earth snapshot anchors emit diverse mapped ore materials (not collapsed to Quartz/Coal).
+        let mut sim = PrehistorySimulation::new_earth(42);
+        sim.step();
+        let tile_count = sim.tiles().len();
+        let bytes = sim.to_snapshot().encode_to_vec();
+        let ctx = PlanetaryTerrainContext::from_snapshot_bytes(&bytes)
+            .expect("PlanetaryTerrainContext should load");
+        let mut seen_ores = std::collections::HashSet::new();
+        for tid in (0..tile_count).step_by(7) {
+            let anchor = ctx.build_anchor(tid).expect("Anchor should build");
+            for occ in &anchor.neighbors[0].occurrences {
+                seen_ores.insert(occ.material);
+            }
+        }
+        let non_quartz_coal = seen_ores
+            .iter()
+            .filter(|&&m| m != MaterialId::QUARTZ_VEIN && m != MaterialId::COAL_SEAM)
+            .count();
+        assert!(
+            non_quartz_coal >= 3,
+            "Expected at least 3 distinct non-quartz/non-coal ore types across Earth tiles, got {:?}",
+            seen_ores
+        );
+
+        // 2. Verify polymetallic hints in a stratum preserve every commodity and merge neighbor densities.
+        let mut anchor = ctx.build_anchor(0).expect("Anchor should build");
+        for (i, nb) in anchor.neighbors.iter_mut().enumerate() {
+            nb.layers = vec![RockLayer {
+                rock: Rock::intrusive(0.75),
+                thickness: 1.0,
+            }];
+            nb.occurrences = if i == 0 {
+                vec![
+                    LayerMineralHint {
+                        layer_index_from_top: 0,
+                        material: MaterialId::NATIVE_COPPER,
+                        grade: 0.75,
+                        abundance: 0.60,
+                        is_interface: false,
+                    },
+                    LayerMineralHint {
+                        layer_index_from_top: 0,
+                        material: MaterialId::GOLD_VEIN,
+                        grade: 0.40,
+                        abundance: 0.30,
+                        is_interface: true,
+                    },
+                ]
+            } else {
+                vec![LayerMineralHint {
+                    layer_index_from_top: 0,
+                    material: MaterialId::GOLD_VEIN,
+                    grade: 0.90,
+                    abundance: 0.90,
+                    is_interface: false,
+                }]
+            };
+        }
+
+        let strat = RegionalStratigraphyField::from_anchor(&anchor);
+        assert_eq!(strat.strata.len(), 1);
+        let veins = &strat.strata[0].mineral_veins;
+        assert_eq!(veins.len(), 2, "Both copper and gold veins must be preserved");
+        let gold = veins
+            .iter()
+            .find(|v| v.material == MaterialId::GOLD_VEIN)
+            .expect("Gold vein present");
+        assert!(
+            gold.density > 0.85,
+            "Neighbor correlation should keep max density, got {}",
+            gold.density
+        );
+        assert!(
+            !gold.is_interface,
+            "Non-interface neighbor hint should relax interface-only restriction"
+        );
+
+        let eval_ctx = strat.sample_context(&anchor, 0.0, 0.0);
+        let col = strat.evaluate_column(&eval_ctx, 0.0, 0.0, 100.0);
+        let mut saw_copper = false;
+        let mut saw_gold = false;
+        for ix in 0..30 {
+            for iy in 0..30 {
+                for iz in 0..15 {
+                    let (mat, _) = strat.sample_bedrock_material(
+                        &col,
+                        (ix as f64) * 3.0,
+                        (iy as f64) * 3.0,
+                        95.0 - (iz as f32) * 2.0,
+                    );
+                    if mat == MaterialId::NATIVE_COPPER {
+                        saw_copper = true;
+                    } else if mat == MaterialId::GOLD_VEIN {
+                        saw_gold = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_copper && saw_gold, "Expected both copper ({saw_copper}) and gold ({saw_gold}) voxels");
     }
 }

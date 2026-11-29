@@ -113,11 +113,14 @@ impl RegionalStratigraphyField {
                     matched_strata[s_idx] = true;
                     strata[s_idx].thickness_by_neighbor_m[nb_idx] += thick_m;
                     for v in layer_veins {
-                        if !strata[s_idx]
+                        if let Some(existing) = strata[s_idx]
                             .mineral_veins
-                            .iter()
-                            .any(|e| e.material == v.material)
+                            .iter_mut()
+                            .find(|e| e.material == v.material)
                         {
+                            existing.density = existing.density.max(v.density);
+                            existing.is_interface = existing.is_interface && v.is_interface;
+                        } else {
                             strata[s_idx].mineral_veins.push(v);
                         }
                     }

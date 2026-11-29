@@ -606,19 +606,33 @@ impl PlanetaryTerrainContext {
             };
 
             // Extract mineral vein hints from TileGeology::derive_layer_occurrences
-            let mut occurrences = Vec::new();
+            let mut occurrences: Vec<LayerMineralHint> = Vec::new();
             let mut depth_km = 0.0f32;
             for (top_down_idx, (idx, layer)) in tile.layers.iter().enumerate().rev().enumerate() {
                 let occs = tile.derive_layer_occurrences(idx, depth_km);
                 for occ in occs {
-                    if let Some((mk, _)) = occ.minerals.first() {
-                        occurrences.push(LayerMineralHint {
-                            layer_index_from_top: top_down_idx,
-                            material: MaterialId::from_mineral_code(mk.code(), &occ.label),
-                            grade: occ.grade,
-                            abundance: occ.abundance,
-                            is_interface: occ.is_interface,
-                        });
+                    for &(mk, min_grade) in &occ.minerals {
+                        if min_grade <= 0.0 {
+                            continue;
+                        }
+                        let material = MaterialId::from_mineral_kind(mk);
+                        let min_abundance = min_grade * occ.thickness_km;
+                        if let Some(existing) = occurrences.iter_mut().find(|h| {
+                            h.layer_index_from_top == top_down_idx
+                                && h.material == material
+                                && h.is_interface == occ.is_interface
+                        }) {
+                            existing.grade = existing.grade.max(min_grade);
+                            existing.abundance = existing.abundance.max(min_abundance);
+                        } else {
+                            occurrences.push(LayerMineralHint {
+                                layer_index_from_top: top_down_idx,
+                                material,
+                                grade: min_grade,
+                                abundance: min_abundance,
+                                is_interface: occ.is_interface,
+                            });
+                        }
                     }
                 }
                 depth_km += layer.thickness;
