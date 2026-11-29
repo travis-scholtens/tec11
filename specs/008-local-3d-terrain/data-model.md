@@ -99,7 +99,7 @@ Canonical material palette covering:
 - `0`: `Air`
 - `1..=15`: Fluids & surficial mantles (`Water`, `OceanWater`, `Ice`, `Snow`, `Topsoil`, `LoessTill`, `AlluvialSilt`, `RiverGravel`, `Sand`, `Peat`, `Talus`, `SaltCrust`)
 - `16..=63`: Exact Tec11 `Rock` types (Igneous: `Basalt`, `Andesite`, `Rhyolite`, `Gabbro`, `Diorite`, `Granite`, `Kimberlite`; Sedimentary: `Claystone`, `Siltstone`, `Sandstone`, `Conglomerate`, `Limestone`, `Chalk`, `ImpactBreccia`; Metamorphic: `Slate`, `Phyllite`, `Schist`, `Greenschist`, `Amphibolite`, `Eclogite`, `Gneiss`, `Granulite`, `Marble`, `Quartzite`, `Hornfels`, `Blueschist`)
-- `64..=95`: Discrete ore/mineral veins (`NativeCopper`, `IronOre`, `GoldVein`, `SilverVein`, `TinOre`, `CoalSeam`, `QuartzVein`, `GemstoneVein`, `SulfurDeposit`, `KimberliteDiamond`)
+- `64..=95`: Discrete ore/mineral veins (`NativeCopper`, `IronOre`, `GoldVein`, `SilverVein`, `TinOre`, `CoalSeam`, `QuartzVein`, `GemstoneVein`, `SulfurDeposit`, `KimberliteDiamond`, `EvaporiteBed`, `NickelPlatinumOre`, `GraphiteSeam`)
 
 ### `HexPrismCell` (`#[repr(C)]`, 4 bytes)
 - `material: MaterialId` (`u16`)

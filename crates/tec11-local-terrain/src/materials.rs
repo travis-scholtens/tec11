@@ -2,6 +2,7 @@
 //! RGB visualization colors, and mappings from Tec11 `Rock` & mineral occurrences.
 
 use tec11_geology::rock::{Rock, RockKind};
+use tec11_geology::tile::MineralKind;
 
 /// Compact material identifier covering Air, surficial mantles/fluids, all Tec11 rock types,
 /// and discrete ore/mineral vein voxels (`data-model.md`: `MaterialId`).
@@ -70,6 +71,9 @@ impl MaterialId {
     pub const GEMSTONE_VEIN: Self = Self(71);
     pub const SULFUR_DEPOSIT: Self = Self(72);
     pub const KIMBERLITE_DIAMOND: Self = Self(73);
+    pub const EVAPORITE_BED: Self = Self(74);
+    pub const NICKEL_PLATINUM_ORE: Self = Self(75);
+    pub const GRAPHITE_SEAM: Self = Self(76);
 
     #[inline]
     pub fn is_air(self) -> bool {
@@ -154,35 +158,104 @@ impl MaterialId {
         }
     }
 
-    /// Map a Tec11 mineral code (from `DepositOccurrence::minerals`) to a discrete vein `MaterialId`.
+    /// Exhaustively map a Tec11 `MineralKind` to its discrete ore/vein `MaterialId`.
+    pub fn from_mineral_kind(kind: MineralKind) -> Self {
+        match kind {
+            MineralKind::Copper => Self::NATIVE_COPPER,
+            MineralKind::Iron => Self::IRON_ORE,
+            MineralKind::Gold => Self::GOLD_VEIN,
+            MineralKind::Silver | MineralKind::LeadZinc => Self::SILVER_VEIN,
+            MineralKind::Tin | MineralKind::Tungsten => Self::TIN_ORE,
+            MineralKind::Coal => Self::COAL_SEAM,
+            MineralKind::Graphite => Self::GRAPHITE_SEAM,
+            MineralKind::Quartz | MineralKind::Flint => Self::QUARTZ_VEIN,
+            MineralKind::Salt | MineralKind::Gypsum => Self::EVAPORITE_BED,
+            MineralKind::Nickel | MineralKind::Platinum => Self::NICKEL_PLATINUM_ORE,
+            MineralKind::Diamond => Self::KIMBERLITE_DIAMOND,
+            MineralKind::Ruby
+            | MineralKind::Sapphire
+            | MineralKind::Emerald
+            | MineralKind::Jade
+            | MineralKind::Lapis
+            | MineralKind::Turquoise
+            | MineralKind::Opal => Self::GEMSTONE_VEIN,
+        }
+    }
+
+    /// Map a Tec11 mineral code (from `MineralKind::code()` or legacy chemical symbols) and
+    /// deposit label to a discrete vein `MaterialId`.
+    ///
+    /// Explicit `code` matches take precedence over `label` keywords so polymetallic deposit
+    /// labels (e.g., `"Gold-Copper Porphyry"`) do not override individual mineral codes.
     pub fn from_mineral_code(code: &str, label: &str) -> Self {
+        match code {
+            "copper" | "Cu" | "CuS" => return Self::NATIVE_COPPER,
+            "iron" | "Fe" | "BIF" => return Self::IRON_ORE,
+            "gold" | "Au" => return Self::GOLD_VEIN,
+            "silver" | "lead_zinc" | "Ag" | "Pb" | "Zn" => return Self::SILVER_VEIN,
+            "tin" | "tungsten" | "Sn" | "W" => return Self::TIN_ORE,
+            "coal" | "C" | "Coal" => return Self::COAL_SEAM,
+            "graphite" => return Self::GRAPHITE_SEAM,
+            "quartz" | "flint" => return Self::QUARTZ_VEIN,
+            "salt" | "gypsum" => return Self::EVAPORITE_BED,
+            "nickel" | "platinum" | "Ni" | "Pt" => return Self::NICKEL_PLATINUM_ORE,
+            "sulfur" | "S" => return Self::SULFUR_DEPOSIT,
+            "diamond" | "Diamond" => return Self::KIMBERLITE_DIAMOND,
+            "ruby" | "sapphire" | "emerald" | "jade" | "lapis" | "turquoise" | "opal" | "Gem"
+            | "Jade" => return Self::GEMSTONE_VEIN,
+            _ => {}
+        }
+
         let lower_label = label.to_ascii_lowercase();
         if lower_label.contains("diamond") || lower_label.contains("kimberlite") {
-            return Self::KIMBERLITE_DIAMOND;
-        }
-        if lower_label.contains("coal") || lower_label.contains("lignite") || lower_label.contains("anthracite") {
-            return Self::COAL_SEAM;
-        }
-        if lower_label.contains("gold") || lower_label.contains("auriferous") {
-            return Self::GOLD_VEIN;
-        }
-        if lower_label.contains("silver") {
-            return Self::SILVER_VEIN;
-        }
-        if lower_label.contains("ruby") || lower_label.contains("emerald") || lower_label.contains("jade") || lower_label.contains("gem") {
-            return Self::GEMSTONE_VEIN;
-        }
-        match code {
-            "Cu" | "CuS" => Self::NATIVE_COPPER,
-            "Fe" | "BIF" => Self::IRON_ORE,
-            "Au" => Self::GOLD_VEIN,
-            "Ag" | "Pb" | "Zn" => Self::SILVER_VEIN,
-            "Sn" | "W" => Self::TIN_ORE,
-            "C" | "Coal" => Self::COAL_SEAM,
-            "S" => Self::SULFUR_DEPOSIT,
-            "Gem" | "Jade" => Self::GEMSTONE_VEIN,
-            "Diamond" => Self::KIMBERLITE_DIAMOND,
-            _ => Self::QUARTZ_VEIN,
+            Self::KIMBERLITE_DIAMOND
+        } else if lower_label.contains("graphite") {
+            Self::GRAPHITE_SEAM
+        } else if lower_label.contains("coal")
+            || lower_label.contains("lignite")
+            || lower_label.contains("anthracite")
+        {
+            Self::COAL_SEAM
+        } else if lower_label.contains("gold") || lower_label.contains("auriferous") {
+            Self::GOLD_VEIN
+        } else if lower_label.contains("silver")
+            || lower_label.contains("lead")
+            || lower_label.contains("zinc")
+        {
+            Self::SILVER_VEIN
+        } else if lower_label.contains("copper") {
+            Self::NATIVE_COPPER
+        } else if lower_label.contains("iron")
+            || lower_label.contains("magnetite")
+            || lower_label.contains("hematite")
+        {
+            Self::IRON_ORE
+        } else if lower_label.contains("tin")
+            || lower_label.contains("tungsten")
+            || lower_label.contains("greisen")
+        {
+            Self::TIN_ORE
+        } else if lower_label.contains("nickel") || lower_label.contains("platinum") {
+            Self::NICKEL_PLATINUM_ORE
+        } else if lower_label.contains("salt")
+            || lower_label.contains("gypsum")
+            || lower_label.contains("evaporite")
+        {
+            Self::EVAPORITE_BED
+        } else if lower_label.contains("sulfur") {
+            Self::SULFUR_DEPOSIT
+        } else if lower_label.contains("ruby")
+            || lower_label.contains("sapphire")
+            || lower_label.contains("emerald")
+            || lower_label.contains("jade")
+            || lower_label.contains("lapis")
+            || lower_label.contains("turquoise")
+            || lower_label.contains("opal")
+            || lower_label.contains("gem")
+        {
+            Self::GEMSTONE_VEIN
+        } else {
+            Self::QUARTZ_VEIN
         }
     }
 
@@ -237,6 +310,9 @@ impl MaterialId {
             Self::GEMSTONE_VEIN => "Gemstone / Jade Lode",
             Self::SULFUR_DEPOSIT => "Volcanic Sulfur Deposit",
             Self::KIMBERLITE_DIAMOND => "Diamondiferous Kimberlite",
+            Self::EVAPORITE_BED => "Evaporite Salt / Gypsum Bed",
+            Self::NICKEL_PLATINUM_ORE => "Nickel-Platinum Sulfide Ore",
+            Self::GRAPHITE_SEAM => "Metamorphic Graphite Seam",
             _ => "Unknown Rock",
         }
     }
@@ -306,6 +382,9 @@ impl MaterialId {
             Self::GEMSTONE_VEIN => [0.18, 0.78, 0.58],
             Self::SULFUR_DEPOSIT => [0.92, 0.88, 0.22],
             Self::KIMBERLITE_DIAMOND => [0.46, 0.86, 0.96],
+            Self::EVAPORITE_BED => [0.92, 0.88, 0.84],
+            Self::NICKEL_PLATINUM_ORE => [0.72, 0.70, 0.58],
+            Self::GRAPHITE_SEAM => [0.24, 0.25, 0.28],
             _ => [0.5, 0.5, 0.5],
         }
     }
@@ -377,5 +456,73 @@ mod tests {
     #[test]
     fn test_hex_prism_cell_size_is_4_bytes() {
         assert_eq!(std::mem::size_of::<HexPrismCell>(), 4);
+    }
+
+    #[test]
+    fn test_all_mineral_kinds_map_consistently_and_are_ores() {
+        let all = [
+            (MineralKind::Iron, MaterialId::IRON_ORE),
+            (MineralKind::Salt, MaterialId::EVAPORITE_BED),
+            (MineralKind::Gypsum, MaterialId::EVAPORITE_BED),
+            (MineralKind::Gold, MaterialId::GOLD_VEIN),
+            (MineralKind::Copper, MaterialId::NATIVE_COPPER),
+            (MineralKind::Tin, MaterialId::TIN_ORE),
+            (MineralKind::Coal, MaterialId::COAL_SEAM),
+            (MineralKind::Graphite, MaterialId::GRAPHITE_SEAM),
+            (MineralKind::Quartz, MaterialId::QUARTZ_VEIN),
+            (MineralKind::Flint, MaterialId::QUARTZ_VEIN),
+            (MineralKind::Silver, MaterialId::SILVER_VEIN),
+            (MineralKind::LeadZinc, MaterialId::SILVER_VEIN),
+            (MineralKind::Tungsten, MaterialId::TIN_ORE),
+            (MineralKind::Nickel, MaterialId::NICKEL_PLATINUM_ORE),
+            (MineralKind::Platinum, MaterialId::NICKEL_PLATINUM_ORE),
+            (MineralKind::Diamond, MaterialId::KIMBERLITE_DIAMOND),
+            (MineralKind::Ruby, MaterialId::GEMSTONE_VEIN),
+            (MineralKind::Sapphire, MaterialId::GEMSTONE_VEIN),
+            (MineralKind::Emerald, MaterialId::GEMSTONE_VEIN),
+            (MineralKind::Jade, MaterialId::GEMSTONE_VEIN),
+            (MineralKind::Lapis, MaterialId::GEMSTONE_VEIN),
+            (MineralKind::Turquoise, MaterialId::GEMSTONE_VEIN),
+            (MineralKind::Opal, MaterialId::GEMSTONE_VEIN),
+        ];
+
+        for (kind, expected) in all {
+            assert_eq!(MaterialId::from_mineral_kind(kind), expected, "{:?}", kind);
+            assert_eq!(
+                MaterialId::from_mineral_code(kind.code(), ""),
+                expected,
+                "code {:?} should map to {:?}",
+                kind.code(),
+                expected
+            );
+            assert!(expected.is_ore(), "{:?} must be in ore range", expected);
+            assert_eq!(expected.category_name(), "Ore / Vein");
+            assert_ne!(expected.name(), "Unknown Rock");
+        }
+    }
+
+    #[test]
+    fn test_mineral_code_precedence_and_legacy_aliases() {
+        // Explicit mineral code must not be hijacked by polymetallic deposit label.
+        assert_eq!(
+            MaterialId::from_mineral_code("copper", "Gold-Copper Porphyry"),
+            MaterialId::NATIVE_COPPER
+        );
+        assert_eq!(
+            MaterialId::from_mineral_code("iron", "Auriferous Banded Iron"),
+            MaterialId::IRON_ORE
+        );
+        // Legacy chemical symbols remain supported.
+        assert_eq!(MaterialId::from_mineral_code("Cu", ""), MaterialId::NATIVE_COPPER);
+        assert_eq!(MaterialId::from_mineral_code("Fe", ""), MaterialId::IRON_ORE);
+        assert_eq!(MaterialId::from_mineral_code("Au", ""), MaterialId::GOLD_VEIN);
+        assert_eq!(MaterialId::from_mineral_code("Ag", ""), MaterialId::SILVER_VEIN);
+        assert_eq!(MaterialId::from_mineral_code("Sn", ""), MaterialId::TIN_ORE);
+        assert_eq!(MaterialId::from_mineral_code("S", ""), MaterialId::SULFUR_DEPOSIT);
+        // Unknown code falls back to label keywords.
+        assert_eq!(
+            MaterialId::from_mineral_code("", "Deep Sapphire Pegmatite"),
+            MaterialId::GEMSTONE_VEIN
+        );
     }
 }
