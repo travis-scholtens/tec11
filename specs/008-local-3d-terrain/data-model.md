@@ -74,12 +74,22 @@ Unified bed correlated across `LocalZoomAnchor.neighbors`:
 Anchor-invariant subdivided mainstem or tributary reach in `DrainageNetwork`:
 - `p0_m: [f64; 2]`, `p1_m: [f64; 2]` — tangent-plane endpoints.
 - `z_water_0_m: f32`, `z_water_1_m: f32` — **invariant**: `z_water_1_m <= z_water_0_m` (strictly non-increasing downstream, SC-005).
+- `z_valley_0_m: f32`, `z_valley_1_m: f32` — smooth, unstepped valley-envelope floor elevations (`>= z_water`). Identical to `z_water_0_m`/`z_water_1_m` on normal reaches; continuous (`z0 -> z_mid -> z1`) across split waterfall reaches so outer valley walls stay smooth while the waterfall carves a recessed inner gorge below.
 - `order: u8` — `0` for planetary mainstem, `1..=2` for procedural tributaries snapping cleanly to parent $Z_{\text{water}}$.
-- `channel_width_m: f32` — Leopold-Maddock active wetted width (`10 m` creeks up to `2,500+ m` giant rivers/estuaries).
-- `channel_depth_m: f32` — carved bed depth below `z_water` (`1.5..34 m`).
-- `valley_half_width_m: f32` — non-negative relief envelope width (`>= channel_width_m * 2.5`).
+- `channel_width_m: f32`, `channel_width_0_m: f32`, `channel_width_1_m: f32` — Leopold-Maddock active wetted width (`8 m` creeks up to `2,800 m` giant rivers/estuaries), vertex-smoothed across consecutive reaches.
+- `channel_depth_m: f32` — carved bed depth below `z_water` (`1.8..34 m`).
+- `valley_half_width_m: f32` — non-negative relief envelope width (`>= channel_width_m * 3.0`).
 - `bend_bias: f32` — thalweg asymmetry in `[-0.55, +0.55]` (outer cut-bank vs. inner point-bar).
 - `discharge: f32` — rainfall- & glacier-melt-weighted catchment discharge.
+
+### `WaterfallSite`
+Deterministic caprock knickpoint waterfall placed on steep descending reaches (`seg_drop >= 12 m`, `slope >= 0.004`):
+- `crest_xy_m: [f64; 2]`, `dir_2d: [f64; 2]` — lip center and unit downstream direction.
+- `z_crest_m: f32` — anchored at natural midpoint `0.5 * (z0 + z1)` (zero upward lift above valley).
+- `z_plunge_m: f32`, `drop_m: f32` — plunge pool water elevation (`z_crest_m - drop_m >= z1`, `drop_m` in `6..18 m`).
+- `width_m: f32` — matches full wetted channel width (`seg.channel_width_m.max(6.0)`).
+- `pool_radius_m: f32`, `pool_depth_m: f32` — scoured plunge-pool basin dimensions.
+- `upstream_slope: f32`, `downstream_slope: f32` — grades matching the split upstream/downstream sub-reaches.
 
 ### `LakeBasin`
 Climate- and rock-gated structural lake basin in `DrainageNetwork`:
@@ -89,8 +99,9 @@ Climate- and rock-gated structural lake basin in `DrainageNetwork`:
 - `state: LakeState` — `Freshwater | Frozen | DryPlaya | SaltFlat` (derived physically from inflow vs. evaporation, bedrock permeability / karst drainage, and `annual_temp_c`).
 
 ### `DrainageNetwork`
-- `reaches: Vec<DrainageReach>` — spatial-grid-indexed mainstems + tributaries.
+- `reaches: Vec<DrainageReach>` — mainstems + tributaries (with steep waterfall reaches split cleanly at the lip).
 - `lakes: Vec<LakeBasin>` — climate- and permeability-gated structural lakes.
+- `waterfalls: Vec<WaterfallSite>` — deterministic caprock knickpoint waterfalls + plunge pools.
 
 ## 4. Leaf 3D Hex-Prism Volume & Chunks (Level 3)
 

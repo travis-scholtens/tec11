@@ -230,17 +230,13 @@ pub fn synthesize_column_with_options(
                     is_sandbar = false;
                     river_water_elev = Some(final_zw);
                 }
-            } else if wf.is_cliff_wall {
-                // Flanking vertical cliff walls beside the falling water sheet stay dry rock
-                elev_m = elev_m * (1.0 - wf.blend) + wf.target_bed_m * wf.blend;
-                if wf.blend > 0.5 && is_river {
-                    is_river = false;
-                    river_water_elev = None;
+            } else if wf.is_cliff_wall && is_river {
+                // Any wetted outer river margin beside the nominal lip width falls smoothly
+                // into the plunge pool instead of forming a dry rock dam wall across the river.
+                elev_m = (wf.fall_bottom_m - 2.0).min(elev_m);
+                if let Some(rz) = river_water_elev {
+                    river_water_elev = Some(rz.max(wf.fall_bottom_m));
                 }
-            } else if !is_river {
-                // Only shape dry banks outside the active river channel; never raise rock inside
-                // an already-wetted river channel.
-                elev_m = elev_m * (1.0 - wf.blend) + wf.target_bed_m * wf.blend;
             }
         }
     }
@@ -886,5 +882,114 @@ mod tests {
             fissure_cells > 40,
             "Expected tectonic fissure cavern voids in uplifted mountains (found {fissure_cells} cells)"
         );
+    }
+
+    #[test]
+    fn test_waterfall_preserves_smooth_outer_valley_and_recessed_gorge() {
+        use crate::rivers::{DrainageReach, WaterfallSite};
+
+        let mut anchor = synthetic_anchor(true, 1.0, 1.0, Rock::intrusive(0.68), 0.60);
+        anchor.neighbors[0].elevation_m = 650.0;
+        anchor.neighbors[0].mountainosity = 2.0;
+        let strat = RegionalStratigraphyField::from_anchor(&anchor);
+        let no_volc = VolcanicField::default();
+
+        // Split waterfall reach: smooth z_valley (620 -> 580 -> 540), stepped z_water (620 -> 580 | 564 -> 540)
+        let wf = WaterfallSite {
+            crest_xy_m: [0.0, 0.0],
+            dir_2d: [1.0, 0.0],
+            z_crest_m: 580.0,
+            z_plunge_m: 564.0,
+            drop_m: 16.0,
+            width_m: 44.0,
+            pool_radius_m: 30.0,
+            pool_depth_m: 5.0,
+            upstream_slope: 40.0 / 150.0,
+            downstream_slope: 24.0 / 147.4,
+        };
+        let drainage = DrainageNetwork {
+            reaches: vec![
+                DrainageReach {
+                    p0_m: [-150.0, 0.0],
+                    p1_m: [0.0, 0.0],
+                    z_water_0_m: 620.0,
+                    z_water_1_m: 580.0,
+                    order: 0,
+                    channel_width_m: 44.0,
+                    channel_width_0_m: 44.0,
+                    channel_width_1_m: 44.0,
+                    channel_depth_m: 3.0,
+                    valley_half_width_m: 260.0,
+                    bend_bias: 0.0,
+                    discharge: 20.0,
+                    z_valley_0_m: 620.0,
+                    z_valley_1_m: 580.0,
+                },
+                DrainageReach {
+                    p0_m: [2.6, 0.0],
+                    p1_m: [150.0, 0.0],
+                    z_water_0_m: 564.0,
+                    z_water_1_m: 540.0,
+                    order: 0,
+                    channel_width_m: 44.0,
+                    channel_width_0_m: 44.0,
+                    channel_width_1_m: 44.0,
+                    channel_depth_m: 3.0,
+                    valley_half_width_m: 260.0,
+                    bend_bias: 0.0,
+                    discharge: 20.0,
+                    z_valley_0_m: 580.0,
+                    z_valley_1_m: 540.0,
+                },
+            ],
+            lakes: Vec::new(),
+            waterfalls: vec![wf],
+        };
+
+        // 1. Centerline stays 100% wet, bed < z_water, and strictly monotonic across the drop
+        let mut prev_zw = f32::INFINITY;
+        for along_i in -30..=60 {
+            let col = synthesize_column(&anchor, &strat, &drainage, &no_volc, along_i as f64, 0.0);
+            let zw = col
+                .water_elev_m
+                .unwrap_or_else(|| panic!("dry gap on waterfall centerline at x={along_i}"));
+            assert!(col.is_river, "centerline at x={along_i} must remain river");
+            assert!(
+                col.surface_elev_m < zw - 0.5,
+                "bed rose into water at x={along_i}: bed={}, zw={zw}",
+                col.surface_elev_m
+            );
+            assert!(
+                zw <= prev_zw + 0.05,
+                "water rebounded uphill at x={along_i}: zw={zw} > prev={prev_zw}"
+            );
+            prev_zw = zw;
+        }
+
+        // 2. Outer valley walls (across = +-45..+-90 m) must stay smooth across along = -3..+5 m
+        //    (no ridge-slicing step cliff across the hillside) and remain >= z_crest_m upstream.
+        for &side in &[-1.0f64, 1.0] {
+            for across_abs in [45.0f64, 65.0, 90.0] {
+                let y = side * across_abs;
+                let up_col = synthesize_column(&anchor, &strat, &drainage, &no_volc, -3.0, y);
+                let dn_col = synthesize_column(&anchor, &strat, &drainage, &no_volc, 5.0, y);
+                assert!(
+                    !up_col.is_river && !dn_col.is_river,
+                    "outer valley wall at y={y} must stay dry"
+                );
+                assert!(
+                    up_col.surface_elev_m >= 580.0,
+                    "upstream bank at y={y} dipped below z_crest=580: {}",
+                    up_col.surface_elev_m
+                );
+                let step = (up_col.surface_elev_m - dn_col.surface_elev_m).abs();
+                assert!(
+                    step < 6.0,
+                    "ridge-slicing cliff artifact on outer valley wall at y={y}: up={}, dn={} (step={step})",
+                    up_col.surface_elev_m,
+                    dn_col.surface_elev_m
+                );
+            }
+        }
     }
 }

@@ -63,8 +63,11 @@
      - Detect structural basins (impact craters where `impact_scar > 0.25`, glaciated alpine cirques/troughs, and inland depressions) as flat-water nodes (`z_lake`) in the drainage graph.
      - Gate surface water physically:
        - **Evaporation vs. inflow**: Hot, arid basins where `evap(annual_temp_c, precip_norm) > inflow` dry into `SALT_CRUST` playas or dry bowls.
-       - **Bedrock permeability**: High-`calcity` karst (`calcity > 0.65`) and coarse permeable sandstone drain underground into aquifers/caverns rather than holding surface lakes; impermeable granite/basalt/claystone/glacially scoured shields retain surface lakes.
+       - **Bedrock permeability**: High-`calcity` karst (`calcity > 0.35`) and coarse permeable sandstone drain underground into aquifers/caverns rather than holding surface lakes; impermeable granite/basalt/claystone/glacially scoured shields retain surface lakes.
        - **Freezing**: Lakes with `annual_temp_c < -2 °C` freeze over with `ICE` / `SNOW`.
+  5. **Knickpoint Waterfalls & Recessed Inner Gorges (`WaterfallSite`)**:
+     - Split steep descending reaches (`seg_drop >= 12 m`, `slope >= 0.004`) at their midpoint into upstream (`z0 -> z_crest`) and downstream (`z_plunge -> z1`) sub-reaches, anchoring `z_crest = 0.5 * (z0 + z1)` at the natural valley height and carving `drop_m` (`6–18 m`) strictly downward across the full river channel width.
+     - Keep `z_valley` continuous (`z0 -> z_mid -> z1`) across both split sub-reaches so the outer mountain valley remains completely smooth while the waterfall incises a recessed inner rock gorge below the valley floor (avoiding both lowered upstream moats and ridge-slicing cliff walls).
 - **Rationale**:
   - Gives the scale consistency of an ideal 1 m globe in $O(1)$ per column (`< 50 ms` per update in WASM), preserves true physical river widths at Level 3 (`1 m/hex`), supports unlimited panning with zero tile seams, and upholds Constitution Principles I & II.
 - **Alternatives Considered**:
