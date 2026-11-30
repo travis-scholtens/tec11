@@ -50,6 +50,12 @@ pub struct DrainageReach {
     /// Thalweg asymmetry in `[-0.55, +0.55]` derived from bend curvature (outer cut-bank vs inner point-bar).
     pub bend_bias: f32,
     pub discharge: f32,
+    /// Smooth, unstepped valley-envelope elevations at `p0_m` and `p1_m` (`>= z_water`).
+    /// Identical to `z_water_0_m`/`z_water_1_m` on normal reaches; on split waterfall reaches,
+    /// stays continuous across the knickpoint (`z0 -> z_mid -> z1`) so the outer mountain valley
+    /// remains 100% smooth while the waterfall carves a recessed inner gorge below it.
+    pub z_valley_0_m: f32,
+    pub z_valley_1_m: f32,
 }
 
 /// Backwards-compatible type alias for `DrainageReach`.
@@ -339,7 +345,7 @@ impl DrainageNetwork {
             let across = (-dx * wf.dir_2d[1] + dy * wf.dir_2d[0]) as f32;
 
             let half_w = (wf.width_m * 0.5).max(3.0);
-            let outer_across = half_w * 2.2 + 22.0;
+            let outer_across = half_w + 16.0;
             let upstream_extent = 24.0f32;
             let downstream_extent = wf.pool_radius_m + 18.0;
 
@@ -360,8 +366,8 @@ impl DrainageNetwork {
             } else {
                 1.0
             };
-            let env_a = if across.abs() > half_w * 1.4 {
-                let t = ((across.abs() - half_w * 1.4) / (outer_across - half_w * 1.4).max(1.0))
+            let env_a = if across.abs() > half_w + 4.0 {
+                let t = ((across.abs() - (half_w + 4.0)) / (outer_across - (half_w + 4.0)).max(1.0))
                     .clamp(0.0, 1.0);
                 1.0 - t * t * (3.0 - 2.0 * t)
             } else {
@@ -375,12 +381,6 @@ impl DrainageNetwork {
             // Resistant caprock shelf upstream (`along <= 0`), dramatic cliff face (`0..2.6 m`),
             // scoured plunge pool (`2.6..2.6+pool_radius_m`), and sloping lower gorge downstream.
             let in_channel_w = across.abs() <= half_w;
-            let bank_rise = if in_channel_w {
-                0.0
-            } else {
-                let d_bank = (across.abs() - half_w).max(0.0);
-                (d_bank * 0.42).min(14.0)
-            };
 
             let mut water_elev_m: Option<f32> = None;
             let mut is_falling_sheet = false;
@@ -394,7 +394,7 @@ impl DrainageNetwork {
                     water_elev_m = Some(z_up);
                     z_up - 1.5
                 } else {
-                    z_up + 1.4 + bank_rise
+                    z_up + 1.2
                 }
             } else if along <= 2.6 {
                 // Vertical cliff face / falling water sheet right at the lip!
@@ -405,10 +405,10 @@ impl DrainageNetwork {
                     // Undercut/recess behind the falling sheet into the plunge pool
                     wf.z_plunge_m - wf.pool_depth_m * 0.55
                 } else {
-                    // Steep flanking cliff wall dropping from upper plateau to lower gorge
+                    // Flanking bank step transitioning smoothly from upper bank to lower bank
                     is_cliff_wall = true;
                     let cliff_u = u * u * (3.0 - 2.0 * u);
-                    (wf.z_crest_m * (1.0 - cliff_u) + wf.z_plunge_m * cliff_u) + 1.4 + bank_rise
+                    (wf.z_crest_m * (1.0 - cliff_u) + wf.z_plunge_m * cliff_u) + 1.2
                 }
             } else {
                 // Downstream plunge pool bowl + sloping lower outflow matching the split downstream reach
@@ -426,7 +426,7 @@ impl DrainageNetwork {
                     water_elev_m = Some(z_down);
                     z_down - 1.8
                 } else {
-                    z_down + 1.6 + bank_rise
+                    z_down + 1.2
                 }
             };
 
@@ -551,9 +551,10 @@ fn build_knickpoint_waterfalls(
         let z0 = seg.z_water_0_m;
         let z1 = seg.z_water_1_m;
         let seg_drop = z0 - z1;
-        // Require a genuine physical drop of at least 6.0 m across this single reach so the
-        // entire waterfall drop is paid out of the reach's real elevation budget (never rebounding).
-        if seg_drop < 6.0 || z1 <= sea_m + 6.0 {
+        // Require a genuine physical drop of at least 12.0 m across this single reach so the
+        // waterfall crest stays AT the natural midpoint elevation (`z_mid`, never lifted above the
+        // valley into an artificial shelf) while carving a >= 6 m drop strictly downward.
+        if seg_drop < 12.0 || z1 <= sea_m + 6.0 {
             continue;
         }
         let mx = 0.5 * (seg.p0_m[0] + seg.p1_m[0]);
@@ -573,17 +574,18 @@ fn build_knickpoint_waterfalls(
         }
 
         let dir_2d = [dx / seg_len, dy / seg_len];
-        // Concentrate up to 85% of this reach's real drop (capped at 20 m) at the knickpoint lip,
-        // leaving a gentle downhill grade upstream (z0 -> z_crest) and downstream (z_plunge -> z1).
-        let drop_m = (seg_drop * 0.85).clamp(6.0, 20.0).min(seg_drop);
-        let remainder = (seg_drop - drop_m).max(0.0);
-        let z_crest_m = z0 - remainder * 0.5;
+        // Keep the waterfall crest AT the natural midpoint elevation (`z_mid`) so the upstream
+        // river sits flush inside its natural valley (zero artificial raised shelf!), and carve
+        // the waterfall drop strictly DOWNWARD into the lower gorge (`z_plunge_m >= z1`).
+        let z_crest_m = 0.5 * (z0 + z1);
+        let max_down_drop = (z_crest_m - z1).max(0.0);
+        let drop_m = (max_down_drop * 0.85).clamp(6.0, 18.0).min(max_down_drop);
         let z_plunge_m = z_crest_m - drop_m;
         let half_len = (seg_len * 0.5).max(10.0) as f32;
         let upstream_slope = ((z0 - z_crest_m) / half_len).max(0.0);
         let downstream_slope = ((z_plunge_m - z1) / (half_len - 2.6).max(10.0)).max(0.0);
-        let width_m = (seg.channel_width_m * 0.85).clamp(6.0, 32.0);
-        let pool_radius_m = (width_m * 0.65 + drop_m * 0.35).clamp(7.0, 22.0);
+        let width_m = seg.channel_width_m.max(6.0);
+        let pool_radius_m = (width_m * 0.55 + drop_m * 0.35).clamp(7.0, 48.0);
         let pool_depth_m = (drop_m * 0.30).clamp(2.5, 6.5);
 
         let score = slope * (1.0 + (seg.channel_width_m / 40.0).min(1.5));
@@ -635,23 +637,31 @@ fn build_knickpoint_waterfalls(
             wf.crest_xy_m[1] + wf.dir_2d[1] * 2.6,
         ];
 
+        let z_val_mid = 0.5 * (orig.z_valley_0_m + orig.z_valley_1_m);
+
         // Replace `reaches[idx]` with upstream half (`p0 -> crest_xy_m`, `z0 -> z_crest_m`)
         reaches[idx] = DrainageReach {
             p0_m: orig.p0_m,
             p1_m: wf.crest_xy_m,
             z_water_0_m: orig.z_water_0_m,
             z_water_1_m: wf.z_crest_m,
+            z_valley_0_m: orig.z_valley_0_m,
+            z_valley_1_m: z_val_mid,
             channel_width_0_m: orig.channel_width_0_m,
             channel_width_1_m: w_mid,
             ..orig
         };
 
         // Append downstream half (`plunge_start -> p1`, `z_plunge_m -> z1`)
+        // Keep `z_valley` continuous (`z_val_mid -> z_valley_1_m`) so the outer valley walls stay
+        // smooth while the waterfall carves a recessed inner rock gorge below the valley floor.
         extra_reaches.push(DrainageReach {
             p0_m: plunge_start,
             p1_m: orig.p1_m,
             z_water_0_m: wf.z_plunge_m,
             z_water_1_m: orig.z_water_1_m,
+            z_valley_0_m: z_val_mid,
+            z_valley_1_m: orig.z_valley_1_m,
             channel_width_0_m: w_mid,
             channel_width_1_m: orig.channel_width_1_m,
             ..orig
@@ -1013,6 +1023,8 @@ fn subdivide_river_edge_with_z<F, G>(
             valley_half_width_m,
             bend_bias,
             discharge: edge.discharge,
+            z_valley_0_m: z0,
+            z_valley_1_m: z1.min(z0),
         });
     }
 
@@ -1090,11 +1102,13 @@ pub fn query_rivers_with_min_width(
         let vx = seg.p1_m[0] - seg.p0_m[0];
         let vy = seg.p1_m[1] - seg.p0_m[1];
         let len2 = vx * vx + vy * vy;
-        let t = if len2 > 1e-9 {
-            (((x_m - seg.p0_m[0]) * vx + (y_m - seg.p0_m[1]) * vy) / len2).clamp(0.0, 1.0)
+        let raw_t = if len2 > 1e-9 {
+            ((x_m - seg.p0_m[0]) * vx + (y_m - seg.p0_m[1]) * vy) / len2
         } else {
             0.0
         };
+        let t = raw_t.clamp(0.0, 1.0);
+        let is_waterfall_downstream = seg.z_valley_0_m > seg.z_water_0_m + 0.5;
         let px = seg.p0_m[0] + t * vx;
         let py = seg.p0_m[1] + t * vy;
         let dx = x_m - px;
@@ -1121,7 +1135,10 @@ pub fn query_rivers_with_min_width(
         let eff_half_w = (base_half_w * bank_wiggle).max(3.0);
 
         let z_water_m = seg.z_water_0_m + (seg.z_water_1_m - seg.z_water_0_m) * (t as f32);
-        let in_channel = dist_m <= eff_half_w;
+        let z_valley_m = seg.z_valley_0_m + (seg.z_valley_1_m - seg.z_valley_0_m) * (t as f32);
+        // Prevent the recessed downstream waterfall reach's circular `t = 0` endcap from poking
+        // upstream past the cliff lip into the upper river channel.
+        let in_channel = dist_m <= eff_half_w && !(is_waterfall_downstream && raw_t < 0.0);
         let bank_dist_m = (dist_m - eff_half_w).max(0.0);
         let valley_u = (bank_dist_m / (eff_valley_w - eff_half_w).max(1.0)).clamp(0.0, 1.0);
         let valley_blend = if in_channel {
@@ -1184,7 +1201,7 @@ pub fn query_rivers_with_min_width(
             let ratio = (valley_blend as f64) / ((bank_dist_m as f64) + 12.0);
             let w = ratio * ratio;
             w_sum += w;
-            z_sum += w * (z_water_m as f64);
+            z_sum += w * (z_valley_m as f64);
             u_sum += w * (valley_u as f64);
             dist_sum += w * (dist_m as f64);
             bank_dist_sum += w * (bank_dist_m as f64);
@@ -1350,6 +1367,8 @@ mod tests {
             valley_half_width_m: 120.0,
             bend_bias: 0.0,
             discharge: 5.0,
+            z_valley_0_m: 2881.0,
+            z_valley_1_m: 2801.0,
         }];
         let anchor = LocalZoomAnchor {
             world_seed: 42,
@@ -1388,8 +1407,14 @@ mod tests {
             let wf = net.query_waterfall(x, 0.0);
 
             let (mut bed, mut zw) = if let Some(r) = rh {
-                assert!(r.in_channel, "centerline at x={x} should be in river channel");
-                (r.bed_elev_m, Some(r.z_water_m))
+                if x <= 0.0 || x >= 2.6 {
+                    assert!(r.in_channel, "centerline at x={x} should be in river channel");
+                }
+                if r.in_channel {
+                    (r.bed_elev_m, Some(r.z_water_m))
+                } else {
+                    (2800.0, None)
+                }
             } else {
                 (2800.0, None)
             };
