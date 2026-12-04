@@ -699,15 +699,20 @@ fn build_structural_lakes(
             continue;
         }
 
-        // Deterministic offset inside tile so lakes aren't all pinned to (0, 0)
-        let ox = (value_noise2(nb.tile_id as f64 * 1.1, 2.3, anchor.world_seed ^ 0x1111) - 0.5)
-            * anchor.parent_tile_radius_m
-            * 0.55;
-        let oy = (value_noise2(nb.tile_id as f64 * 1.1, 7.9, anchor.world_seed ^ 0x2222) - 0.5)
-            * anchor.parent_tile_radius_m
-            * 0.55;
-        let cx = if is_crater { nb.local_xy_m[0] } else { nb.local_xy_m[0] + ox };
-        let cy = if is_crater { nb.local_xy_m[1] } else { nb.local_xy_m[1] + oy };
+        // Deterministic offset inside tile so lakes aren't all pinned to (0, 0).
+        // Impact crater lakes share the tile's anchor-invariant crater center with geomorphology
+        // and stratigraphy so the water basin sits inside the carved crater bowl.
+        let [cx, cy] = if is_crater {
+            anchor.impact_crater_center_xy_m(nb)
+        } else {
+            let ox = (value_noise2(nb.tile_id as f64 * 1.1, 2.3, anchor.world_seed ^ 0x1111) - 0.5)
+                * anchor.parent_tile_radius_m
+                * 0.55;
+            let oy = (value_noise2(nb.tile_id as f64 * 1.1, 7.9, anchor.world_seed ^ 0x2222) - 0.5)
+                * anchor.parent_tile_radius_m
+                * 0.55;
+            [nb.local_xy_m[0] + ox, nb.local_xy_m[1] + oy]
+        };
 
         // Don't overlap an active mainstem channel
         if let Some(rh) = query_rivers_with_min_width(reaches, cx, cy, 0.0, false) {

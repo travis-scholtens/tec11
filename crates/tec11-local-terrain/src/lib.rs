@@ -1370,4 +1370,91 @@ mod tests {
         }
         assert!(saw_copper && saw_gold, "Expected both copper ({saw_copper}) and gold ({saw_gold}) voxels");
     }
+
+    #[test]
+    fn test_impact_crater_offset_and_alignment() {
+        let mut sim = PrehistorySimulation::new_earth(42);
+        sim.step();
+        let bytes = sim.to_snapshot().encode_to_vec();
+        let ctx = PlanetaryTerrainContext::from_snapshot_bytes(&bytes)
+            .expect("PlanetaryTerrainContext should load");
+
+        // Pick a land tile and give it an impact scar (clearing river edges so the crater lake spawns).
+        let land_tid = (0..sim.tiles().len())
+            .find(|&tid| {
+                ctx.build_anchor(tid)
+                    .map(|a| a.center().elevation_m > 400.0)
+                    .unwrap_or(false)
+            })
+            .expect("Earth snapshot should have a land tile");
+
+        let mut anchor = ctx.build_anchor(land_tid).expect("Anchor should build");
+        anchor.river_edges.clear();
+        for (i, nb) in anchor.neighbors.iter_mut().enumerate() {
+            nb.impact_scar = if i == 0 { 0.85 } else { 0.0 };
+            nb.is_glaciated = false;
+            nb.glacier_cover = 0.0;
+            nb.mountainosity = 5.0; // prevent structural non-crater lakes
+            nb.elevation_m = 600.0;
+        }
+
+        let crater_xy = anchor.impact_crater_center_xy_m(anchor.center());
+        let dist_from_origin = (crater_xy[0].powi(2) + crater_xy[1].powi(2)).sqrt();
+        let r = anchor.parent_tile_radius_m;
+        assert!(
+            dist_from_origin >= r * 0.13 && dist_from_origin <= r * 0.49,
+            "Crater center {:?} should be deterministically offset away from (0, 0) within [0.14R, 0.48R], got {:.1} m (R={:.1} m)",
+            crater_xy,
+            dist_from_origin,
+            r
+        );
+
+        let field = LocalTerrainWorld::new(anchor.clone(), LocalVolumeConfig::default());
+        let lake = field
+            .drainage
+            .lakes
+            .iter()
+            .find(|l| {
+                (l.center_xy_m[0] - crater_xy[0]).hypot(l.center_xy_m[1] - crater_xy[1]) < 1e-3
+            })
+            .expect("Crater lake should be placed at the offset impact crater center");
+        assert!(
+            (lake.center_xy_m[0].hypot(lake.center_xy_m[1])) > 1000.0,
+            "Crater lake should not be pinned to (0, 0), got {:?}",
+            lake.center_xy_m
+        );
+
+        // Verify stratigraphic impact warp is centered at crater_xy, not (0, 0)
+        let strat_ctx_crater = field
+            .stratigraphy
+            .sample_context(&anchor, crater_xy[0], crater_xy[1]);
+        let strat_ctx_rim = field
+            .stratigraphy
+            .sample_context(&anchor, crater_xy[0] + 2600.0, crater_xy[1]);
+        assert_eq!(
+            strat_ctx_crater.impact_crater_center.map(|(c, _)| c),
+            Some(crater_xy)
+        );
+        let warp_center = field
+            .stratigraphy
+            .structural_warp_m(&strat_ctx_crater, crater_xy[0], crater_xy[1]);
+        let warp_rim = field.stratigraphy.structural_warp_m(
+            &strat_ctx_rim,
+            crater_xy[0] + 2600.0,
+            crater_xy[1],
+        );
+        assert!(
+            warp_center < warp_rim - 10.0,
+            "Stratigraphic crater bowl should be depressed at crater_xy ({warp_center:.1} m) relative to rim ({warp_rim:.1} m)"
+        );
+
+        // Verify different tile IDs produce distinct crater offsets
+        let mut nb_other = anchor.neighbors[0].clone();
+        nb_other.tile_id = land_tid + 1;
+        let other_xy = anchor.impact_crater_center_xy_m(&nb_other);
+        assert!(
+            (other_xy[0] - crater_xy[0]).hypot(other_xy[1] - crater_xy[1]) > 100.0,
+            "Different tile IDs should produce distinct crater centers"
+        );
+    }
 }

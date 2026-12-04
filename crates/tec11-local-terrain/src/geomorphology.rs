@@ -88,16 +88,18 @@ pub fn synthesize_column_with_options(
         + meso_noise * (7.0 + 52.0 * m_norm)
         + micro_noise * (1.5 + 10.0 * m_norm);
 
-    // Impact crater rim & bowl topography if impact_scar > 0.25
-    if ctx.impact_scar > 0.25 {
-        let r_m = (x_m * x_m + y_m * y_m).sqrt() as f32;
+    // Impact crater rim & bowl topography centered on the tile's anchor-invariant crater center
+    if let Some(([cx, cy], scar)) = anchor.nearest_impact_crater(x_m, y_m) {
+        let dx = x_m - cx;
+        let dy = y_m - cy;
+        let r_m = (dx * dx + dy * dy).sqrt() as f32;
         let crater_r = 2200.0f32;
         let rn = r_m / crater_r;
         if rn < 1.0 {
-            elev_m -= 90.0 * ctx.impact_scar * (1.0 - rn * rn);
+            elev_m -= 90.0 * scar * (1.0 - rn * rn);
         } else if rn < 1.35 {
             let t = 1.0 - (rn - 1.0) / 0.35;
-            elev_m += 32.0 * ctx.impact_scar * t * t;
+            elev_m += 32.0 * scar * t * t;
         }
     }
 

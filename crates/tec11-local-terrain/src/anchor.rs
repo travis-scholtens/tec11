@@ -839,6 +839,57 @@ impl LocalZoomAnchor {
         &self.neighbors[0]
     }
 
+    /// Anchor-invariant deterministic impact crater center `[x_m, y_m]` inside `nb`'s coarse tile.
+    ///
+    /// Projects a deterministic polar offset (derived from `(world_seed, nb.tile_id)`) along
+    /// `nb`'s canonical spherical tangent frame (`tile_frames`) so craters and crater lakes are
+    /// not pinned to `(0, 0)` and remain positionally invariant across tile boundaries.
+    pub fn impact_crater_center_xy_m(&self, nb: &NeighborTileSample) -> [f64; 2] {
+        let (east_2d, north_2d) = self
+            .tile_frames
+            .iter()
+            .find(|f| f.tile_id == nb.tile_id)
+            .map(|f| (f.east_2d, f.north_2d))
+            .unwrap_or(([1.0, 0.0], [0.0, 1.0]));
+
+        let h1 = splitmix64(
+            self.world_seed
+                ^ (nb.tile_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ 0x6a09_e667_f3bc_c908,
+        );
+        let h2 = splitmix64(h1 ^ 0xbb67_ae85_84ca_a73b);
+        let u_ang = ((h1 >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        let u_rad = ((h2 >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+
+        let angle = u_ang * 2.0 * PI;
+        let offset_m = self.parent_tile_radius_m.max(1000.0) * (0.14 + 0.34 * u_rad);
+        let oe = angle.cos() * offset_m;
+        let on = angle.sin() * offset_m;
+        [
+            nb.local_xy_m[0] + east_2d[0] * oe + north_2d[0] * on,
+            nb.local_xy_m[1] + east_2d[1] * oe + north_2d[1] * on,
+        ]
+    }
+
+    /// Return the nearest impact crater `(center_xy_m, impact_scar)` among `self.neighbors`
+    /// with `impact_scar > 0.25`.
+    pub fn nearest_impact_crater(&self, x_m: f64, y_m: f64) -> Option<([f64; 2], f32)> {
+        let mut best: Option<([f64; 2], f32, f64)> = None;
+        for nb in &self.neighbors {
+            if nb.impact_scar <= 0.25 {
+                continue;
+            }
+            let c = self.impact_crater_center_xy_m(nb);
+            let dx = x_m - c[0];
+            let dy = y_m - c[1];
+            let d2 = dx * dx + dy * dy;
+            if best.map_or(true, |(_, _, bd2)| d2 < bd2) {
+                best = Some((c, nb.impact_scar, d2));
+            }
+        }
+        best.map(|(c, scar, _)| (c, scar))
+    }
+
     /// Project a geographic `(lat_deg, lon_deg)` (matching `SphericalGrid`'s `+Z` polar convention)
     /// into this anchor's local tangent plane `(x_m, y_m)`.
     pub fn project_lat_lon_to_xy_m(&self, lat_deg: f32, lon_deg: f32) -> [f64; 2] {
@@ -999,6 +1050,14 @@ fn hash_bytes_fnv1a(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 #[inline]
