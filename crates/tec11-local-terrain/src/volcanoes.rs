@@ -135,7 +135,7 @@ impl VolcanicField {
     pub fn build(
         anchor: &LocalZoomAnchor,
         strat: &RegionalStratigraphyField,
-        _drainage: &DrainageNetwork,
+        drainage: &DrainageNetwork,
     ) -> Self {
         let mut edifices = Vec::new();
         let sea_m = anchor.sea_level_m as f32;
@@ -159,17 +159,6 @@ impl VolcanicField {
             let u2 = value_noise2(nb.tile_id as f64 * 0.71, 5.7, seed ^ 0x22b2) as f64;
             let u3 = value_noise2(nb.tile_id as f64 * 0.71, 9.1, seed ^ 0x33c3) as f32;
             let u4 = value_noise2(nb.tile_id as f64 * 0.71, 13.7, seed ^ 0x44d4) as f32;
-
-            // Anchor-invariant deterministic offset inside the coarse tile using its canonical frame
-            let off_scale = match kind {
-                VolcanoKind::ShieldVolcano => 0.18,
-                VolcanoKind::ResurgentCaldera => 0.22,
-                VolcanoKind::Stratovolcano | VolcanoKind::VolcanicNeck => 0.34,
-            };
-            let oe = (u1 - 0.5) * 2.0 * tile_r * off_scale;
-            let on = (u2 - 0.5) * 2.0 * tile_r * off_scale;
-            let cx = nb.local_xy_m[0] + east_2d[0] * oe + north_2d[0] * on;
-            let cy = nb.local_xy_m[1] + east_2d[1] * oe + north_2d[1] * on;
 
             let m_fac = (nb.mountainosity / 6.0).clamp(0.3, 1.4);
             let (
@@ -224,6 +213,50 @@ impl VolcanicField {
                     (br, ph, 0.0, 0.0, 0.0, 0.0, (32.0 + 28.0 * u3).clamp(28.0, 62.0))
                 }
             };
+
+            // Anchor-invariant deterministic offset inside the coarse tile using its canonical frame.
+            // If the nominal summit/caldera overlaps a mainstem river corridor, shift to the
+            // clearest candidate on a canonical-frame ring inside the tile so rivers do not slice
+            // slot canyons through volcanic summits and crater lakes.
+            let off_scale = match kind {
+                VolcanoKind::ShieldVolcano => 0.18,
+                VolcanoKind::ResurgentCaldera => 0.22,
+                VolcanoKind::Stratovolcano | VolcanoKind::VolcanicNeck => 0.34,
+            };
+            let oe = (u1 - 0.5) * 2.0 * tile_r * off_scale;
+            let on = (u2 - 0.5) * 2.0 * tile_r * off_scale;
+            let mut cx = nb.local_xy_m[0] + east_2d[0] * oe + north_2d[0] * on;
+            let mut cy = nb.local_xy_m[1] + east_2d[1] * oe + north_2d[1] * on;
+
+            let required_clear_m = (caldera_radius_m.max(base_radius_m * 0.25) as f64) + 2_500.0;
+            let mut best_clear_m = min_mainstem_clearance_m(drainage, cx, cy);
+            if best_clear_m < required_clear_m {
+                let want_land = nb.elevation_m > sea_m + 20.0;
+                let base_ring_ang = u1 * std::f64::consts::TAU;
+                for &r_frac in &[0.34_f64, 0.50_f64] {
+                    let r_off = tile_r * r_frac;
+                    for i in 0..12 {
+                        let ang = base_ring_ang + (i as f64) * (std::f64::consts::TAU / 12.0);
+                        let ce = ang.cos() * r_off;
+                        let cn = ang.sin() * r_off;
+                        let px = nb.local_xy_m[0] + east_2d[0] * ce + north_2d[0] * cn;
+                        let py = nb.local_xy_m[1] + east_2d[1] * ce + north_2d[1] * cn;
+                        if want_land {
+                            let pctx = strat.sample_context(anchor, px, py);
+                            let pe = anchor.sample_history_fine_ground(px, py, pctx.base_elevation_m);
+                            if pe <= sea_m + 15.0 {
+                                continue;
+                            }
+                        }
+                        let clear = min_mainstem_clearance_m(drainage, px, py);
+                        if clear > best_clear_m {
+                            best_clear_m = clear;
+                            cx = px;
+                            cy = py;
+                        }
+                    }
+                }
+            }
 
             let dike_count = match kind {
                 VolcanoKind::VolcanicNeck => 4u8,
@@ -290,7 +323,11 @@ impl VolcanicField {
             let caldera_floor_z_m = (min_rim_e - caldera_depth_m * 0.85)
                 .min(base_e + peak_height_m - caldera_depth_m);
 
-            let (crater_lake_z_m, crater_lake_state) = if anchor.has_atmosphere && caldera_radius_m >= 500.0 {
+            let caldera_breached_by_river = best_clear_m < (caldera_radius_m as f64) + 600.0;
+            let (crater_lake_z_m, crater_lake_state) = if anchor.has_atmosphere
+                && caldera_radius_m >= 500.0
+                && !caldera_breached_by_river
+            {
                 // Keep lake surface strictly below the lowest rim spill point (including relief noise margin)
                 let spill_limit = min_rim_e - (caldera_depth_m * 0.35).max(45.0);
                 if caldera_floor_z_m > sea_m + 10.0 && spill_limit > caldera_floor_z_m + 12.0 {
@@ -703,6 +740,34 @@ fn min_dike_distance(r: f32, theta: f32, angles: &[f32; 4], count: u8) -> f32 {
     best
 }
 
+/// Minimum signed clearance (meters) from `(x_m, y_m)` to the outer valley margin of any
+/// mainstem river reach (`order == 0`) in `drainage`. Returns `f64::INFINITY` when no mainstem
+/// reaches exist. Uses only mainstem reaches so placement stays anchor-invariant across tiles.
+fn min_mainstem_clearance_m(drainage: &DrainageNetwork, x_m: f64, y_m: f64) -> f64 {
+    let mut best = f64::INFINITY;
+    for seg in &drainage.reaches {
+        if seg.order != 0 {
+            continue;
+        }
+        let vx = seg.p1_m[0] - seg.p0_m[0];
+        let vy = seg.p1_m[1] - seg.p0_m[1];
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 1e-6 {
+            (((x_m - seg.p0_m[0]) * vx + (y_m - seg.p0_m[1]) * vy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let px = seg.p0_m[0] + t * vx;
+        let py = seg.p0_m[1] + t * vy;
+        let dist = (x_m - px).hypot(y_m - py);
+        let clearance = dist - (seg.valley_half_width_m as f64);
+        if clearance < best {
+            best = clearance;
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,5 +912,59 @@ mod tests {
         let hadean_f = VolcanicField::build(&hadean_a, &hadean_s, &empty_drain);
         assert_eq!(hadean_f.edifices.len(), 1);
         assert!(hadean_f.edifices[0].crater_lake_z_m.is_none());
+    }
+
+    #[test]
+    fn shield_volcano_avoids_mainstem_river_and_preserves_crater_lake() {
+        use crate::anchor::CoarseRiverEdge;
+
+        // First build a Shield Volcano with no rivers to find its nominal center.
+        let base_a = make_anchor(Rock::extrusive(0.38), 0.0, true, 2.0, 0.6, 22.0, true);
+        let base_s = RegionalStratigraphyField::from_anchor(&base_a);
+        let base_f = VolcanicField::build(&base_a, &base_s, &DrainageNetwork::default());
+        let nom = &base_f.edifices[0];
+        assert_eq!(nom.kind, VolcanoKind::ShieldVolcano);
+
+        // Now place a mainstem river running straight through that nominal summit center!
+        let mut river_a = base_a.clone();
+        river_a.neighbors[0].elevation_m = 3450.0;
+        river_a.river_edges.push(CoarseRiverEdge {
+            edge_id: 9001,
+            from_xy_m: [nom.center_xy_m[0] - 80_000.0, nom.center_xy_m[1]],
+            to_xy_m: [nom.center_xy_m[0] + 80_000.0, nom.center_xy_m[1]],
+            from_elev_m: 3600.0,
+            to_elev_m: 3300.0,
+            discharge: 25.0,
+        });
+
+        let strat = RegionalStratigraphyField::from_anchor(&river_a);
+        let drainage = DrainageNetwork::build(&river_a, &strat);
+        let volc = VolcanicField::build(&river_a, &strat, &drainage);
+        assert_eq!(volc.edifices.len(), 1);
+        let ed = &volc.edifices[0];
+
+        // Volcano should have shifted away from the mainstem river so the caldera & crater lake
+        // are completely clear of the carved river corridor.
+        let clear = min_mainstem_clearance_m(&drainage, ed.center_xy_m[0], ed.center_xy_m[1]);
+        assert!(
+            clear > (ed.caldera_radius_m as f64) + 2_000.0,
+            "Shifted Shield Volcano caldera (r={:.0} m) should be clear of mainstem river valley, got clearance={clear:.0} m",
+            ed.caldera_radius_m
+        );
+        assert!(
+            ed.crater_lake_z_m.is_some(),
+            "Unbreached shifted Shield Volcano should retain its crater lake"
+        );
+        // Verify no river reach touches any point inside the caldera rim.
+        for i in 0..8 {
+            let ang = (i as f64) * std::f64::consts::TAU / 8.0;
+            let px = ed.center_xy_m[0] + ang.cos() * (ed.caldera_radius_m as f64);
+            let py = ed.center_xy_m[1] + ang.sin() * (ed.caldera_radius_m as f64);
+            let rh = drainage.query_rivers(px, py, 0.0, false);
+            assert!(
+                rh.map_or(true, |r| !r.in_channel && r.valley_blend < 0.01),
+                "Mainstem river should not carve into caldera rim at ({px:.0}, {py:.0}): {rh:?}"
+            );
+        }
     }
 }
