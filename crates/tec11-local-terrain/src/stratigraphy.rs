@@ -34,6 +34,7 @@ pub struct InterpolatedLocalContext {
     pub mountainosity: f32,
     pub subduction: f32,
     pub impact_scar: f32,
+    pub impact_crater_center: Option<([f64; 2], f32)>,
     pub soil_depth_m: f32,
     pub soil_fertility: f32,
     pub glacier_cover: f32,
@@ -222,6 +223,7 @@ impl RegionalStratigraphyField {
             mountainosity,
             subduction,
             impact_scar,
+            impact_crater_center: anchor.nearest_impact_crater(x_m, y_m),
             soil_depth_m,
             soil_fertility,
             glacier_cover,
@@ -254,16 +256,18 @@ impl RegionalStratigraphyField {
         let fault_phase = fbm2(u / 420.0, v / 900.0, self.world_seed ^ 0xf407, 2);
         let fault_step = ((fault_phase * 5.0).tanh()) * fault_amp;
 
-        // Impact crater bowl depression / raised rim if impact_scar > 0
-        let impact_warp = if ctx.impact_scar > 0.25 {
-            let r_km = ((x_m * x_m + y_m * y_m).sqrt() / 1000.0) as f32;
+        // Impact crater bowl depression / raised rim centered on the tile's offset crater
+        let impact_warp = if let Some(([cx, cy], scar)) = ctx.impact_crater_center {
+            let dx = x_m - cx;
+            let dy = y_m - cy;
+            let r_km = ((dx * dx + dy * dy).sqrt() / 1000.0) as f32;
             let crater_r = 2.5f32;
             let norm_r = r_km / crater_r;
             if norm_r < 1.0 {
-                -60.0 * ctx.impact_scar * (1.0 - norm_r * norm_r)
+                -60.0 * scar * (1.0 - norm_r * norm_r)
             } else if norm_r < 1.4 {
                 let t = 1.0 - (norm_r - 1.0) / 0.4;
-                22.0 * ctx.impact_scar * t * t
+                22.0 * scar * t * t
             } else {
                 0.0
             }
