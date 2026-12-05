@@ -680,52 +680,137 @@ fn build_structural_lakes(
 ) -> Vec<LakeBasin> {
     let mut lakes = Vec::new();
     let sea_m = anchor.sea_level_m as f32;
+    let tile_r = anchor.parent_tile_radius_m.max(1000.0);
+
+    let probe_elev = |x: f64, y: f64| {
+        let ctx = strat.sample_context(anchor, x, y);
+        let base_e = anchor.sample_history_fine_ground(x, y, ctx.base_elevation_m);
+        (base_e, ctx)
+    };
+
+    let overlaps_mainstem = |x: f64, y: f64| -> bool {
+        if let Some(rh) = query_rivers_with_min_width(reaches, x, y, 0.0, false) {
+            rh.dist_m < rh.bank_dist_m + 6000.0 || rh.valley_blend > 0.35
+        } else {
+            false
+        }
+    };
 
     for nb in anchor.neighbors.iter().take(7) {
         if nb.elevation_m <= sea_m + 35.0 {
             continue;
         }
-        // Only spawn structural lakes where geology creates a basin:
-        // impact craters, glaciated alpine troughs/shields, or low-slope structural basins
+
         let is_crater = nb.impact_scar > 0.25;
         let is_glacial_basin = nb.is_glaciated || nb.glacier_cover > 0.35;
-        let basin_roll = value_noise2(
-            (nb.tile_id as f64) * 0.73,
-            (anchor.world_seed & 0xffff) as f64 * 0.19,
-            anchor.world_seed ^ 0x6f2a_19d3,
-        );
-        let is_structural = nb.mountainosity < 2.4 && basin_roll > 0.76;
-        if !is_crater && !is_glacial_basin && !is_structural {
-            continue;
-        }
 
-        // Deterministic offset inside tile so lakes aren't all pinned to (0, 0).
-        // Impact crater lakes share the tile's anchor-invariant crater center with geomorphology
-        // and stratigraphy so the water basin sits inside the carved crater bowl.
-        let [cx, cy] = if is_crater {
-            anchor.impact_crater_center_xy_m(nb)
-        } else {
-            let ox = (value_noise2(nb.tile_id as f64 * 1.1, 2.3, anchor.world_seed ^ 0x1111) - 0.5)
-                * anchor.parent_tile_radius_m
-                * 0.55;
-            let oy = (value_noise2(nb.tile_id as f64 * 1.1, 7.9, anchor.world_seed ^ 0x2222) - 0.5)
-                * anchor.parent_tile_radius_m
-                * 0.55;
-            [nb.local_xy_m[0] + ox, nb.local_xy_m[1] + oy]
-        };
-
-        // Don't overlap an active mainstem channel
-        if let Some(rh) = query_rivers_with_min_width(reaches, cx, cy, 0.0, false) {
-            if rh.dist_m < rh.bank_dist_m + 6000.0 || rh.valley_blend > 0.35 {
+        // Impact craters physically carve a closed bowl at their anchor-invariant crater center.
+        // All other lakes form ONLY where the tile's actual terrain has a closed topographic
+        // depression (every direction outward goes uphill) — never via an artificial center bias
+        // or arbitrary probability roll.
+        let (cx, cy, base_e, ctx, rx, ry, depth, z_water_m, angle) = if is_crater {
+            let [x, y] = anchor.impact_crater_center_xy_m(nb);
+            if overlaps_mainstem(x, y) {
                 continue;
             }
-        }
+            let (e, c) = probe_elev(x, y);
+            if e <= sea_m + 25.0 {
+                continue;
+            }
+            let ang = ((nb.tile_id as f32) * 1.13).rem_euclid(std::f32::consts::PI);
+            (
+                x,
+                y,
+                e,
+                c,
+                2200.0f32,
+                2100.0f32,
+                34.0f32,
+                (e - 8.0).max(sea_m + 4.0),
+                ang,
+            )
+        } else {
+            let (east_2d, north_2d) = anchor
+                .tile_frames
+                .iter()
+                .find(|f| f.tile_id == nb.tile_id)
+                .map(|f| (f.east_2d, f.north_2d))
+                .unwrap_or(([1.0, 0.0], [0.0, 1.0]));
 
-        let ctx = strat.sample_context(anchor, cx, cy);
-        let base_e = anchor.sample_history_fine_ground(cx, cy, ctx.base_elevation_m);
-        if base_e <= sea_m + 25.0 {
-            continue;
-        }
+            let offset_xy = |oe: f64, on: f64| -> [f64; 2] {
+                [
+                    nb.local_xy_m[0] + east_2d[0] * oe + north_2d[0] * on,
+                    nb.local_xy_m[1] + east_2d[1] * oe + north_2d[1] * on,
+                ]
+            };
+
+            // 19 uniform candidates covering the full tile interior (center + 6-ring + 12-ring)
+            let mut candidates: Vec<[f64; 2]> = Vec::with_capacity(19);
+            candidates.push(nb.local_xy_m);
+            for i in 0..6 {
+                let a = (i as f64) * std::f64::consts::FRAC_PI_3;
+                let r = tile_r * 0.38;
+                candidates.push(offset_xy(a.cos() * r, a.sin() * r));
+            }
+            for i in 0..12 {
+                let a = ((i as f64) + 0.5) * (std::f64::consts::PI / 6.0);
+                let r = tile_r * 0.72;
+                candidates.push(offset_xy(a.cos() * r, a.sin() * r));
+            }
+
+            let ring_r = (tile_r * 0.22).clamp(4_500.0, 12_000.0);
+            let min_enclosure_m = if is_glacial_basin { 4.0f32 } else { 6.0f32 };
+
+            // Find the deepest genuine closed topographic depression in the tile
+            let mut best: Option<(f64, f64, f32, f32, f32, f32)> = None;
+            for [px, py] in candidates {
+                if overlaps_mainstem(px, py) {
+                    continue;
+                }
+                let (e_center, _) = probe_elev(px, py);
+                if e_center <= sea_m + 25.0 {
+                    continue;
+                }
+                let mut ring_min = f32::INFINITY;
+                let mut low_dir_idx = 0usize;
+                for k in 0..6 {
+                    let a = (k as f64) * std::f64::consts::FRAC_PI_3;
+                    let re = a.cos() * ring_r;
+                    let rn = a.sin() * ring_r;
+                    let rx_m = px + east_2d[0] * re + north_2d[0] * rn;
+                    let ry_m = py + east_2d[1] * re + north_2d[1] * rn;
+                    let (e_ring, _) = probe_elev(rx_m, ry_m);
+                    if e_ring < ring_min {
+                        ring_min = e_ring;
+                        low_dir_idx = k;
+                    }
+                }
+                let enclosure = ring_min - e_center;
+                if enclosure >= min_enclosure_m {
+                    let better = best.map_or(true, |b| enclosure > b.4);
+                    if better {
+                        let elong_ang = (low_dir_idx as f32) * std::f32::consts::FRAC_PI_3;
+                        best = Some((px, py, e_center, ring_min, enclosure, elong_ang));
+                    }
+                }
+            }
+
+            let Some((bx, by, be, ring_min, enclosure, elong_ang)) = best else {
+                continue;
+            };
+            let (_, ctx) = probe_elev(bx, by);
+            let z_w = (be + (enclosure * 0.45).min(12.0))
+                .min(ring_min - 1.5)
+                .max(sea_m + 4.0);
+            let depth = (enclosure * 0.8 + 8.0).clamp(12.0, 34.0);
+            let (rx, ry) = if is_glacial_basin {
+                (3800.0f32, 1800.0f32)
+            } else {
+                (4600.0f32, 2800.0f32)
+            };
+            (bx, by, be, ctx, rx, ry, depth, z_w, elong_ang)
+        };
+
         let col_strata = strat.evaluate_column(&ctx, cx, cy, base_e);
         let top = &col_strata[0];
         let clasticity = nb
@@ -744,21 +829,13 @@ fn build_structural_lakes(
             top.salinity,
         );
 
-        let (rx, ry, depth) = if is_crater {
-            (2200.0f32, 2100.0f32, 34.0f32)
-        } else if is_glacial_basin {
-            (3800.0f32, 1600.0f32, 26.0f32)
-        } else {
-            (4600.0f32, 2800.0f32, 16.0f32)
-        };
-        let angle = (basin_roll * std::f64::consts::PI) as f32;
         lakes.push(LakeBasin {
             center_xy_m: [cx, cy],
             radius_x_m: rx,
             radius_y_m: ry,
             cos_a: angle.cos(),
             sin_a: angle.sin(),
-            z_water_m: (base_e - 8.0).max(sea_m + 4.0),
+            z_water_m,
             max_depth_m: depth,
             state,
         });
@@ -1447,5 +1524,115 @@ mod tests {
             );
             prev_zw = z_water;
         }
+    }
+
+    #[test]
+    fn structural_lakes_form_only_in_closed_depressions_anywhere_in_tile() {
+        use crate::anchor::{FineGroundSample, NeighborTileSample, SnapshotStage, TileCanonicalFrame};
+
+        let tile_r = 50_000.0f64;
+        let make_anchor = |fine_samples: Vec<FineGroundSample>| LocalZoomAnchor {
+            world_seed: 777,
+            stage: SnapshotStage::History,
+            grid_size: 5,
+            radius_km: 6371.0,
+            parent_tile_id: 10,
+            parent_tile_radius_m: tile_r,
+            anchor_normal: [0.0, 1.0, 0.0],
+            tangent_east: [1.0, 0.0, 0.0],
+            tangent_north: [0.0, 0.0, 1.0],
+            sea_level_m: 0.0,
+            has_atmosphere: true,
+            has_life: true,
+            is_pentagon: false,
+            neighbors: vec![NeighborTileSample {
+                tile_id: 10,
+                local_xy_m: [0.0, 0.0],
+                elevation_m: 1200.0,
+                bottom_m: -3000.0,
+                mountainosity: 2.0,
+                subduction: 0.0,
+                has_intrusion: false,
+                impact_scar: 0.0,
+                soil_depth_m: 1.0,
+                soil_fertility: 0.5,
+                is_glaciated: true,
+                glacier_cover: 0.5,
+                annual_temp_c: 4.0,
+                precip_norm: 0.7,
+                tidal_range_m: 1.0,
+                wind_vec: [1.0, 0.0],
+                layers: Vec::new(),
+                occurrences: Vec::new(),
+            }],
+            river_edges: Vec::new(),
+            fine_samples,
+            fine_spacing_m: 6_000.0,
+            tile_frames: vec![TileCanonicalFrame {
+                tile_id: 10,
+                east_2d: [1.0, 0.0],
+                north_2d: [0.0, 1.0],
+            }],
+        };
+
+        // 1. Monotonic sloped mountain tile (even though glaciated!) must form ZERO lakes.
+        let mut slope_samples = Vec::new();
+        for gx in -12..=12 {
+            for gy in -12..=12 {
+                let x = (gx as f64) * 5_000.0;
+                let y = (gy as f64) * 5_000.0;
+                let elev = 1200.0 + (x / 1000.0) as f32 * 4.0;
+                slope_samples.push(FineGroundSample {
+                    local_xy_m: [x, y],
+                    elevation_m: elev,
+                });
+            }
+        }
+        let slope_anchor = make_anchor(slope_samples);
+        let strat = RegionalStratigraphyField::from_anchor(&slope_anchor);
+        let slope_lakes = build_structural_lakes(&slope_anchor, &strat, &[]);
+        assert!(
+            slope_lakes.is_empty(),
+            "monotonic sloped glaciated tile must not spawn an artificial center pond"
+        );
+
+        // 2. Closed off-center depression near (+34 km, +10 km) must place the lake there,
+        //    NOT near (0, 0), with water level strictly below the surrounding rim.
+        let target_x = 34_000.0f64;
+        let target_y = 10_000.0f64;
+        let mut basin_samples = Vec::new();
+        for gx in -12..=12 {
+            for gy in -12..=12 {
+                let x = (gx as f64) * 5_000.0;
+                let y = (gy as f64) * 5_000.0;
+                let d = (x - target_x).hypot(y - target_y);
+                let bowl = if d < 18_000.0 {
+                    let t = (1.0 - d / 18_000.0) as f32;
+                    -45.0 * t * t
+                } else {
+                    0.0
+                };
+                basin_samples.push(FineGroundSample {
+                    local_xy_m: [x, y],
+                    elevation_m: 1200.0 + bowl,
+                });
+            }
+        }
+        let basin_anchor = make_anchor(basin_samples);
+        let strat_b = RegionalStratigraphyField::from_anchor(&basin_anchor);
+        let basin_lakes = build_structural_lakes(&basin_anchor, &strat_b, &[]);
+        assert_eq!(basin_lakes.len(), 1, "closed off-center depression should form 1 lake");
+        let lk = &basin_lakes[0];
+        let dist_from_target = (lk.center_xy_m[0] - target_x).hypot(lk.center_xy_m[1] - target_y);
+        assert!(
+            dist_from_target < 8_000.0,
+            "lake should form at the actual off-center low point, not tile center; got {:?} (dist={dist_from_target})",
+            lk.center_xy_m
+        );
+        assert!(
+            lk.z_water_m < 1200.0,
+            "lake water elevation ({}) must sit strictly below the surrounding 1200 m rim",
+            lk.z_water_m
+        );
     }
 }
